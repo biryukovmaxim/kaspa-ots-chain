@@ -1,11 +1,11 @@
 //! The KOC covenants as hand-emitted raw txscripts.
 //!
 //! The Argent/Silverscript pipeline in `contracts/` compiles the same logic
-//! through a generic actor ABI. This module compiles it the way `kaspa-xmss`
-//! does: straight-line [`ScriptBuilder`] emitters, one per contract fragment,
-//! with the stack choreography documented at every step. No `OpPick`, no
-//! `OpRoll`, no `OpRot` — every emitter keeps its operands in a fixed stack
-//! order so deep stack indexing is never needed.
+//! through a generic actor ABI. This module compiles it directly: straight-line
+//! [`ScriptBuilder`] emitters, one per contract fragment, with the stack
+//! choreography documented at every step. Every emitter keeps its operands in
+//! a fixed stack order, so values are reached by `OpDup`/`OpSwap`/`OpOver`
+//! and the altstack rather than by position.
 //!
 //! Two invariants hold across every emitter here:
 //!

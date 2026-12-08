@@ -35,7 +35,7 @@
 
 use crate::ots::{PROOF_BYTES, Word};
 use crate::rawscript::{
-    emit_digit_sum, emit_lane, emit_num2bin_le, emit_recovery, push_bytes,
+    emit_digit_sum, emit_num2bin_le, emit_recovery, push_bytes,
 };
 use kaspa_txscript::opcodes::codes::*;
 use kaspa_txscript::script_builder::{ScriptBuilder, ScriptBuilderResult};

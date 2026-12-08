@@ -4,7 +4,7 @@
 //! into straight-line opcodes: same logic, no actor ABI. The state (the guard)
 //! is a data push at offset 0 of the redeem script, the witness is
 //! `proof-words ‖ salt ‖ previous`, and the whole verifier is a fixed stack
-//! choreography with zero `OpPick`/`OpRoll`.
+//! choreography over the data stack and altstack.
 //!
 //! # Layout
 //!
@@ -24,14 +24,14 @@
 //!
 //! The guard lives at the bottom of the data stack for the whole script (the
 //! link check reads it with `OpOver`); every fragment above touches only the
-//! stack top, so nothing is ever in the way and nothing needs indexing.
+//! stack top.
 
 use kaspa_txscript::opcodes::codes::*;
 use kaspa_txscript::script_builder::{ScriptBuilder, ScriptBuilderResult};
 
 use crate::ots::{PROOF_BYTES, Word};
 use crate::rawscript::{
-    emit_digit_sum, emit_lane, emit_num2bin_le, emit_recovery, emit_successor_check, push_bytes,
+    emit_digit_sum, emit_num2bin_le, emit_recovery, emit_successor_check, push_bytes,
 };
 
 /// Bytes of the state template at offset 0: the `OpData32 ‖ guard` push plus
@@ -311,7 +311,7 @@ fn emit_vault(b: &mut ScriptBuilder, guard: &Word, script_len: i64) -> ScriptBui
 mod tests {
     use super::*;
     use crate::ots::{Signature, SigningKey, Word};
-    use crate::rawscript::run_script;
+    use crate::rawscript::{emit_lane, run_script};
     use kaspa_consensus_core::{
         hashing::sighash::SigHashReusedValuesUnsync,
         tx::{
