@@ -2,6 +2,7 @@ pub mod advanced;
 pub mod advanced_genesis;
 pub mod deposit_inbox;
 pub mod ots;
+pub mod rawscript;
 pub mod receive_target;
 
 use ots::Word;
