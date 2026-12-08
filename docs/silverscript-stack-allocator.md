@@ -73,6 +73,38 @@ of copying them up and nipping the old slot afterwards.
 
 Peephole runs on the emitter helpers, so it composes with everything below.
 
+### Phase B0: usage-weighted layout ordering
+
+A binding's depth does not have to be its birth order. The shadow-stack
+layout is a compiler-internal fiction: depth is observable only through the
+emitted pick/roll indices, so the layout may be permuted freely wherever
+every emitter agrees on the new order. Formally, choosing the order is
+weighted minimum-cost coloring (color = depth, weight = use count), but the
+ISA cost curve is a cliff rather than a slope: reads at depth 0-1 cost 1 B
+(`OpDup`/`OpOver`), reads at depth >= 2 cost a flat 2-3 B. Ordering by
+usage therefore collapses to keeping the two hottest live bindings at
+depths 0-1 in each region with a use-count-sorted order below; the sort
+stands in for the optimal coloring. See [Prior art](#prior-art).
+
+The permutation machinery already exists. `emit_stack_reordering`
+(`stack_bindings.rs`) transforms any layout into any target layout (local
+opcode fast path, altstack suffix-rebuild fallback). If/else joins already
+reconcile divergent layouts (`compile.rs`), so branch-local orderings work
+today with one reorder at the merge, whose cost simply enters the budget.
+Entry layouts are built from witness argument depths at function start:
+the ABI fixes arrival order, but a single reordering right after the
+arguments land amortizes over the whole body.
+
+Mechanism: the Phase B dry pass records per-region weighted use counts;
+each region's layout is chosen by descending use count, and one reordering
+is emitted at region entry when its cost is below the projected read
+savings. Rebindings already move the rebound binding to the top
+(`emit_update_stack_for_rebinding`), so a static per-region ordering
+composes with the existing dynamic behavior. Rolls and rebinds shift other
+bindings' depths, which makes access cost state-dependent: the static
+ordering is a heuristic guarded by the per-function bailout below, not an
+optimum.
+
 ### Phase B: home allocation (linear scan over the binding timeline)
 
 Per compiled function, run one dry pass that records the shadow-stack
@@ -150,5 +182,39 @@ typed stack model that is the language's value, converting size bugs into
 fund-loss bugs. Allocation keeps every guarantee while removing the same
 bytes.
 
-Estimated effort: Phase A one to two weeks, Phase B three to five weeks
-including the differential harness.
+Estimated effort: Phase A one to two weeks, Phase B0 about one week once
+the dry pass exists, Phase B three to five weeks including the differential
+harness.
+
+## Prior art
+
+- [Sethi-Ullman numbering](https://dl.acm.org/doi/10.1145/321607.321620)
+  (Sethi & Ullman, JACM 1970), with the DAG treatment in
+  [Aho-Johnson-Ullman](https://doi.org/10.1145/321992.322001) (JACM 1977):
+  evaluate the higher-need subtree first; Phase A's consume-in-place and
+  commutative flip.
+- [Bruno & Lassagne](https://doi.org/10.1145/321892.321901) (JACM 1975):
+  optimal code generation for stack machines.
+  [Bruno-Sethi](https://doi.org/10.1145/321958.321971) (JACM 1976) proves
+  the DAG case NP-complete, which is why every phase here is a heuristic
+  with a bailout rather than an optimal algorithm.
+- Stack allocation, [Maierhofer & Ertl 1998](https://doi.org/10.1007/BFb0026432)
+  and [Park et al. 2011](https://elc.yonsei.ac.kr/assets/papers/pdf/treegraphs.pdf):
+  mapping values onto an operand stack to minimize manipulation; the field
+  name for Phase B.
+- Usage-weighted spill prioritization,
+  [Quong & Chen 1993](https://docs.lib.purdue.edu/ecetr/232/), and solc's
+  Yul StackCompressor + Rematerialiser ([Solidity optimizer
+  docs](https://docs.soliditylang.org/en/latest/internals/optimizer.html)):
+  Phase B's home classes and rematerialization.
+- Minimum-cost (sum) coloring,
+  [Mitchem & Morriss 1997](https://doi.org/10.1016/S0012-365X(96)00005-2)
+  and [Salavatipour 2003](https://doi.org/10.1016/S0166-218X(02)00249-4):
+  the formal shape of Phase B0, with color = depth and weight = use count.
+- [CashScript compiler thesis](https://staff.fnwi.uva.nl/a.s.z.belloum/MSctheses/MScthesis_Rosco_Kalis.pdf)
+  (Kalis, section 5.1.5): `OP_ROLL` on a variable's final use and an
+  explicit call for improved stack ordering from known future uses, in a
+  sibling Script compiler; the closest published prior art for Phase B0.
+- Next-use local allocation (Fraser-Hanson's lcc allocator, surveyed by
+  [Cooper-McKinley-Torczon](https://www.clear.rice.edu/comp512/Lectures/Papers/survey.pdf)):
+  the dynamic counterpart when regions are too short to justify a reorder.
