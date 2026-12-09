@@ -28,18 +28,35 @@ The first input holds 200 KAS. Each payment sends 10 KAS, sets a fixture fee of 
 * **The sum check has a cheap script implementation.** Seven digest bytes fit in one positive script integer with room for the calculation. The contract sums their high and low nibbles in parallel and uses reduction modulo 255 to extract the exact total. It checks the sum before doing the 480 hash steps. The final four bytes are zero-padded. The verifier assembles endpoint data in four groups, then hashes one flat byte string. No internal group hashes or authentication tree are needed. [Algorithm and arithmetic](cryptography.md)
 * **The base trades witness against code.** A base-256 candidate needs 1,024 B of chain values, but the compiler must emit code for up to 255 steps per lane. Base 16 gave the smallest total within the seven generated alternatives. The specialized shipped implementation saves a further 815 redeem-script bytes over the generic base-16 compiler result. [Profile sweep](profiles.md)
 
-## What raw opcodes could save
+## What raw opcodes save
 
 In the ordinary KOC1 input, 2,112 bytes are cryptographic fields, 6,586 are the redeem script, and 13 are entry selection and push framing. Hand assembly could target the cost of stack manipulation, branching, repeated slicing and argument handling. It would carry the same 2,112 bytes if it retained this protocol. The 480 executed native chain hashes would also remain.
 
-A generous upper bound illustrates the room available. In a single, loop-free straight-line script using one native instruction per chain hash, the execution of 480 hashes already requires at least 480 instruction bytes. Even a fictitious verifier that spent zero bytes on every other operation could therefore save **at most 6,106 redeem-script bytes** from this implementation. Real verification must also parse the witness, check the digest and sums, authenticate the vault and enforce its outputs. This bound is deliberately loose. An expected percentage or fee saving for hand assembly would require an implementation and a measurement. All delivered contracts and benchmark variants use Argent and Silverscript.
+A generous upper bound illustrates the room available. In a single, loop-free straight-line script using one native instruction per chain hash, the execution of 480 hashes already requires at least 480 instruction bytes. Even a fictitious verifier that spent zero bytes on every other operation could therefore save **at most 6,106 redeem-script bytes** from this implementation. Real verification must also parse the witness, check the digest and sums, authenticate the vault and enforce its outputs. This bound is deliberately loose.
+
+The raw script family in [src/rawscript](../src/rawscript) measures it. The family re-implements the KOC1 and KOC2 covenants as hand-emitted txscripts with the same witness, the same checks and the same 480 executed chain hashes, and its tests run both families through the same engine on the same fixtures.
+
+| Metric | Compiled | Raw | Raw share |
+| --- | ---: | ---: | ---: |
+| KOC1 redeem script | 6,586 B | 3,867 B | 58.7% |
+| KOC1 full input script | 8,711 B | 6,114 B | 70.2% |
+| KOC1 executed VM units | 178,511 | 133,943 | 75.0% |
+| KOC2 vault redeem script | 7,073 B | 4,431 B | 62.7% |
+| KOC2 receipt redeem script | 135 B | 118 B | 87.4% |
+
+Hand assembly saves 2,719 KOC1 redeem bytes, 41.3%, well inside the bound. The saving is choreography, not protocol. Argent's actor ABI keeps a typed virtual stack, so reading a non-top local costs an index push plus `OpPick` and rebinding costs `OpNip` or `OpRoll` plus `OpDrop`; 27% of the compiled KOC1 instructions are this shuffling, spread evenly across the script. The raw scripts park each value on the altstack once and pop it in reverse-fetch order, keep operands in place instead of re-copying them, fold each lane result in as it is produced, and derive repeated literals from values already on the stack. The `OpBlake3` hashes and the halving comparisons are identical in both families. Executed units fall by a similar factor because indexing cost scales with depth.
+
+The family covers the KOC1 vault, the KOC2 receive modes and the KOC2 deposit Inbox, with full-transaction engine tests and known-answer oracles against the Rust reference. The same saving is reachable inside the Silverscript compiler instead of by hand: [Stack-slot allocator proposal](silverscript-stack-allocator.md).
 
 ## Reproduce
 
 ```sh
 cargo run --locked
 cargo run --locked -- --lamport
+cargo test --lib rawscript -- --nocapture
 ```
+
+The last command prints the raw-family table above from its size tests.
 
 Measured with Rust 1.97.1, Argent commit `427df7f24b9f9a00dc7796f99930e2ee95c0c44b`, Silverscript 1.0.2, `kaspa-txscript` 2.2.0 and `kaspa-consensus-core` 2.1.0. Cargo.lock pins the published Rust packages. Local sibling Silverscript `5bad0f6` and Rusty Kaspa `68cf8a5` supplied additional implementation context. The executable links the versions in Cargo.lock.
 
