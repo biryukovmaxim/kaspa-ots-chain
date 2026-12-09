@@ -22,20 +22,22 @@ nearly the whole size gap to one thing: positional stack addressing.
 | Literals and slicing (`OpData*`, `OpSubstr`, `OpSize`) | ~700 B | ~340 B | -360 |
 | Digit arithmetic (`Mod/Add/Mul` vs `Sub/Else` spine) | 537 B | 439 B | -98 |
 | `OpBlake3`, `OpLessThan` (the actual verifier) | 1156 B | 1156 B | 0 |
-| **Total** | **6586 B** | **3867 B** | **-2719** |
+| **Total** | **6586 B** | **4157 B** | **-2429** |
 
 The compiled column is current. The raw columns in this section were
 histogram-diffed at the raw family's earlier baseline (KOC1 4598 B, KOC2
-vault 5142 B); the raw scripts have since shed a further 731 B (KOC1) and
-711 B (KOC2 vault) of parking, literal and operand cost, so the component
-rows understate the raw side.
+vault 5142 B); the raw scripts have since shed parking, literal and
+operand cost and then gained the Argent-parity hardening (single-copy
+witness fields with in-script duplication, full pay-path requires,
+per-lane word-width checks, signature-script length pins), netting
+4157 B on KOC1, so the component rows are indicative, not exact.
 
-KOC2 shows the same shape (addressing -2333 B, parking +704 B, total -2642 B).
+KOC2 shows the same shape (addressing -2333 B, parking +704 B).
 Of 6178 instructions in the compiled KOC1 script, 1699 are pure shuffling: 27%.
 The verifier core compiles identically in both. The tax is diffuse: the
 unrolled 64-lane body is not even byte-periodic (baked indices differ per
 lane), so there is no hot loop to carve out. Script units drop in proportion
-(178,511 vs 133,943, 75.0%) because deep stack indexing is metered by depth.
+(178,511 vs 136,110, 76.2%) because deep stack indexing is metered by depth.
 
 ## Where the tax originates in the compiler
 
@@ -168,7 +170,7 @@ recomputing them. Worth ~0.4 KB on KOC1 but independent of allocation.
    full-tx, and mutation suites as an external covenant-heavy corpus), assert
    identical accept/reject on every vector.
 2. Size snapshots per contract in CI, with the expected band: KOC1 6586 B to
-   roughly 4.8-5.3 KB (Phase A+B; the hand-written 3867 B also uses Phase C
+   roughly 4.8-5.3 KB (Phase A+B; the hand-written 4157 B also uses Phase C
    tricks), KOC2 7073 B to roughly 5.4-5.9 KB. Units should drop 15-20%.
 3. Determinism: compile twice, byte-equal artifacts.
 
