@@ -328,8 +328,7 @@ fn emit_receive_entry(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
     b.add_op(OpDup)?;
     b.add_i64(32)?;
     b.add_i64(40)?;
-    b.add_op(OpSubstr)?;
-    b.add_op(OpBin2Num)?; // [state, state, min_recv]
+    b.add_op(OpSubstr)?; // [state, state, min_recv] — the LE8 slice is a valid positive script number
     b.add_op(OpDup)?;
     b.add_op(Op0)?;
     b.add_op(OpGreaterThan)?;
@@ -385,6 +384,8 @@ fn emit_pay_prologue(b: &mut ScriptBuilder, script_len: i64) -> ScriptBuilderRes
     b.add_i64(32)?;
     b.add_op(OpSubstr)?; // [.., state, zero32]
     b.add_op(OpNip)?; // [.., zero32]
+    // Stays parked for the whole pay entry: the link fallback fetches it
+    // as its zero (prev ⊕ prev would cost the same but more bytes).
     b.add_op(OpToAltStack)?; // alt: [state, zero32]
 
     // native_spend on the pay path too.
@@ -515,8 +516,7 @@ fn emit_receipt_mode(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
     b.add_op(OpDup)?;
     b.add_op(OpSize)?; // [dest, dest, len]
     b.add_op(Op2)?;
-    b.add_op(OpSwap)?; // [dest, dest, 2, len]
-    b.add_op(OpLessThanOrEqual)?; // 2 <= len
+    b.add_op(OpGreaterThanOrEqual)?; // len >= 2
     b.add_op(OpVerify)?;
     b.add_op(OpNip)?; // [dest]
 
@@ -564,8 +564,12 @@ fn emit_credit_mode(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
     // cov(receiver) != zero, != own id
     emit_receiver_index(b)?;
     b.add_op(OpInputCovenantId)?; // [covr]
+    // zero = covr ⊕ covr (no baked literal); four copies — Xor eats two,
+    // Equal pairs one, one survives for the destination compare below
     b.add_op(OpDup)?;
-    b.add_data(&[0u8; 32])?; // [covr, covr, zero32]
+    b.add_op(OpDup)?;
+    b.add_op(OpDup)?;
+    b.add_op(OpXor)?;
     b.add_op(OpEqual)?;
     b.add_op(OpNot)?;
     b.add_op(OpVerify)?; // [covr]
@@ -628,15 +632,20 @@ fn emit_intent(
     b.add_op(Op0)?;
     b.add_op(OpGreaterThan)?;
     b.add_op(OpVerify)?; // [prev, allow, amt]
-    // self.value - next.value - amount == allowance. Widen and park an
-    // amt copy for the transcript first (Dup only reaches the top), park
-    // an allow copy for the compare, run the math on the remaining single
-    // amt, so nothing survives below the riders.
-    b.add_op(OpDup)?; // [prev, allow, amt, amt]
+    // self.value - next.value - amount == allowance. Widen and park the
+    // transcript pair up front — allowLE below amtLE, matching the
+    // transcript's byte order — then run the math on the remaining single
+    // amt; the compare reaches the allow rider with OpOver (no park).
+    b.add_op(OpOver)?; // [prev, allow, amt, allowC]
+    b.add_op(OpDup)?; // allowance >= 0, checked once here
+    b.add_op(Op0)?;
+    b.add_op(OpGreaterThanOrEqual)?;
+    b.add_op(OpVerify)?;
+    emit_num2bin_le(b, 8)?; // [prev, allow, amt, allowLE]
+    b.add_op(OpToAltStack)?; // park allowLE; [prev, allow, amt]
+    b.add_op(OpDup)?;
     emit_num2bin_le(b, 8)?; // [prev, allow, amt, amtLE]
     b.add_op(OpToAltStack)?; // park amtLE; [prev, allow, amt]
-    b.add_op(OpOver)?; // [prev, allow, amt, allowC]
-    b.add_op(OpToAltStack)?; // park allowC; [prev, allow, amt]
     b.add_op(OpTxInputIndex)?;
     b.add_op(OpTxInputAmount)?; // [prev, allow, amt, self]
     b.add_op(OpTxInputIndex)?;
@@ -646,7 +655,7 @@ fn emit_intent(
     b.add_op(OpSub)?;
     b.add_op(OpSwap)?;
     b.add_op(OpSub)?; // [prev, allow, diff]
-    b.add_op(OpFromAltStack)?; // allowC: [prev, allow, diff, allowC]
+    b.add_op(OpOver)?; // [prev, allow, diff, allow]
     b.add_op(OpNumEqualVerify)?; // [prev, allow]
 
     // intent = "KOC2/pay" ‖ id ‖ guard ‖ previous ‖ LE64(min_recv)
@@ -670,41 +679,36 @@ fn emit_intent(
     b.add_op(OpEqual)?;
     b.add_op(OpNot)?;
     b.add_op(OpVerify)?; // [allow, prev, prev]
-    b.add_op(OpFromAltStack)?; // acc: [allow, prev, prev, acc]
+    b.add_op(OpToAltStack)?; // park the prevT splice copy; [allow, prev]
+    b.add_op(OpFromAltStack)?; // prevT: [allow, prev, prevT]
+    b.add_op(OpFromAltStack)?; // acc: [allow, prev, prevT, acc]
     b.add_op(OpSwap)?;
     b.add_op(OpCat)?; // [allow, prev, acc‖prevT]
-    b.add_op(OpToAltStack)?; // park the splice; [allow, prev]
-    b.add_op(OpSwap)?; // [prev, allow]
-    b.add_op(OpFromAltStack)?; // [prev, allow, acc‖prevT]
     // min_receive > 0 on the pay path, then its LE64 into the transcript.
     emit_min_receive(b, min_receive)?;
-    b.add_op(OpBin2Num)?;
+    b.add_op(OpDup)?; // the LE8 literal is a valid positive script number
     b.add_op(Op0)?;
     b.add_op(OpGreaterThan)?;
     b.add_op(OpVerify)?;
-    emit_min_receive(b, min_receive)?;
-    b.add_op(OpCat)?; // [prev, acc‖min_recv]
-    // LE64(amount): already widened, so a plain cat.
+    b.add_op(OpCat)?; // [prev, allow, acc‖min_recv]
+    // LE64(amount) and LE64(allowance): both widened and parked at the
+    // equation in byte order — plain cats.
     b.add_op(OpFromAltStack)?; // amtLE
-    b.add_op(OpCat)?; // [prev, acc‖amtLE]
-    // LE64(allowance), checked nonnegative first: the rider sits under the
-    // accumulator: park the acc (on top), work the rider, splice back.
-    b.add_op(OpToAltStack)?; // park acc; [prev, allow]
-    b.add_op(OpDup)?;
-    b.add_op(Op0)?;
-    b.add_op(OpGreaterThanOrEqual)?;
-    b.add_op(OpVerify)?;
-    emit_num2bin_le(b, 8)?; // [prev, allowLE]
-    b.add_op(OpFromAltStack)?; // acc: [prev, allowLE, acc]
-    b.add_op(OpSwap)?;
-    b.add_op(OpCat)?; // [prev, acc‖allowLE]
+    b.add_op(OpCat)?; // [.., acc‖amtLE]
+    b.add_op(OpFromAltStack)?; // allowLE
+    b.add_op(OpCat)?; // [.., acc‖allowLE]
     // u8(mode)
     b.add_op(OpFromAltStack)?; // mode2
     emit_num2bin_le(b, 1)?;
     b.add_op(OpCat)?;
     // destination tail
     b.add_op(OpFromAltStack)?; // dest2
-    b.add_op(OpCat)?; // [prev, intent]
+    b.add_op(OpCat)?; // [allow, prev, intent]
+    // Drop the spent allow rider from the bottom and restore the pair.
+    b.add_op(OpToAltStack)?; // park intent; [allow, prev]
+    b.add_op(OpSwap)?; // [prev, allow]
+    b.add_op(OpDrop)?; // [prev]
+    b.add_op(OpFromAltStack)?; // [prev, intent]
     Ok(())
 }
 
@@ -717,43 +721,48 @@ fn emit_koc2_link(
     guard: &Word,
     sites: &mut Vec<usize>,
 ) -> ScriptBuilderResult<()> {
-    // Park a spare pk for the fallback candidate.
-    b.add_op(OpDup)?; // [prev, pk, pkSpare]
-    b.add_op(OpToAltStack)?; // [prev, pk]
-    // previous != guard: three rider copies (Equal pairs one with the guard
-    // literal, two remain: one for cand1, the rider for the successor).
-    b.add_op(OpToAltStack)?; // park pk; [prev]
+    // One guard literal total: the comparison retains a copy on main across
+    // the branch (Swap Over Equal), and `previous != guard` is enforced on
+    // both accepting paths. The fallback's zero comes from the prologue's
+    // parked zero32 — prev ⊕ prev and the oracle's [0; 32] are the same 32
+    // bytes. `zero32` must therefore stay parked until here.
+    b.add_op(OpDup)?; // pk spare: [prev, pk, pkS]
+    b.add_op(OpToAltStack)?; // alt: [.., zero32, pkS]; [prev, pk]
+    b.add_op(OpToAltStack)?; // park pk; alt: [.., pkS, pk]; [prev]
     b.add_op(OpDup)?;
-    b.add_op(OpDup)?;
-    emit_guard(b, guard, sites)?; // [prev, prev, prev, guard]
+    b.add_op(OpDup)?; // [prev, prev, prev]
+    b.add_op(OpFromAltStack)?; // pk: [prev, prev, prev, pk]
+    b.add_op(OpSwap)?; // [prev, prev, pk, prev]
+    b.add_data(LINK_TAG)?;
+    b.add_op(OpSwap)?;
+    b.add_op(OpCat)?; // [prev, prev, pk, tag‖prev]
+    b.add_op(OpSwap)?;
+    b.add_op(OpCat)?;
+    b.add_op(OpBlake3)?; // [prev, prev, cand1]
+    emit_guard(b, guard, sites)?; // [prev, prev, cand1, guard]
+    b.add_op(OpSwap)?; // [prev, prev, guard, cand1]
+    b.add_op(OpOver)?; // retain a guard copy: [prev, prev, guard, cand1, guard]
+    b.add_op(OpEqual)?; // [prev, prev, guard, bool]
+    b.add_op(OpIf)?;
+    // cand1 matched: previous != guard.
     b.add_op(OpEqual)?;
     b.add_op(OpNot)?;
-    b.add_op(OpVerify)?; // [prev, prev]
-    b.add_op(OpFromAltStack)?; // pk: [prev, prev, pk]
-    b.add_op(OpSwap)?; // [prev, pk, prev]
-    b.add_data(LINK_TAG)?;
-    b.add_op(OpSwap)?;
-    b.add_op(OpCat)?; // [prev, pk, tag ‖ prev]
-    b.add_op(OpSwap)?;
-    b.add_op(OpCat)?;
-    b.add_op(OpBlake3)?; // [prev, cand]
-    emit_guard(b, guard, sites)?; // [prev, cand, guard]
-    b.add_op(OpEqual)?;
-    b.add_op(OpIf)?;
-    b.add_op(OpFromAltStack)?; // spare pk
-    b.add_op(OpDrop)?; // [prev]
+    b.add_op(OpVerify)?; // [prev]
     b.add_op(OpElse)?;
-    b.add_op(OpDup)?;
-    b.add_op(OpDup)?;
-    b.add_op(OpXor)?; // [prev, zero]
+    // Terminal fallback: link(zero32, pk) == guard, then previous != guard.
+    b.add_op(OpDup)?; // guard spare: [prev, prev, guard, guard]
+    b.add_op(OpFromAltStack)?; // pkS: [prev, prev, guard, guard, pkS]
+    b.add_op(OpFromAltStack)?; // zero32: [.., pkS, zero32]
     b.add_data(LINK_TAG)?;
     b.add_op(OpSwap)?;
+    b.add_op(OpCat)?; // [.., pkS, tag‖zero32]
+    b.add_op(OpSwap)?;
     b.add_op(OpCat)?;
-    b.add_op(OpFromAltStack)?; // spare pk
-    b.add_op(OpCat)?;
-    b.add_op(OpBlake3)?; // [prev, cand2]
-    emit_guard(b, guard, sites)?; // [prev, cand2, guard]
-    b.add_op(OpEqualVerify)?; // [prev]
+    b.add_op(OpBlake3)?; // [prev, prev, guard, guard, cand2]
+    b.add_op(OpEqualVerify)?; // cand2 == guard: [prev, prev, guard]
+    b.add_op(OpEqual)?;
+    b.add_op(OpNot)?;
+    b.add_op(OpVerify)?; // previous != guard: [prev]
     b.add_op(OpEndIf)?;
     Ok(())
 }
@@ -802,8 +811,6 @@ fn emit_koc2_successor(
     b.add_data(&[STATE_LEN as u8 - 1])?; // the OpData40 opcode byte
     b.add_op(OpSwap)?;
     b.add_op(OpCat)?; // [own, mr, 0x28 ‖ prevS]
-    b.add_op(OpToAltStack)?;
-    b.add_op(OpFromAltStack)?;
     b.add_op(OpSwap)?;
     b.add_op(OpCat)?; // [own, acc = state']
 

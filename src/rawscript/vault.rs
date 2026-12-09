@@ -290,46 +290,40 @@ fn emit_vault(b: &mut ScriptBuilder, guard: &Word, script_len: i64) -> ScriptBui
     emit_recovery(b)?; // [prev, pk], alt: [guard]; widths checked per lane
 
     // Link check. Ordinary transition: link(previous, pk) == guard; terminal
-    // fallback: link(zero, pk) == guard. `previous` rides the main bottom;
-    // the guard is fetched off the altstack bottom first and re-parked above
-    // the spares so every fetch is the top.
-    b.add_op(OpFromAltStack)?; // guard; [prev, pk, guard]; alt: []
-    b.add_op(OpDup)?;
-    b.add_op(OpToAltStack)?; // spare guard; alt: [guardSpare]
-    b.add_op(OpSwap)?; // [prev, guard, pk]
-    b.add_op(OpDup)?;
-    b.add_op(OpToAltStack)?; // spare pk; alt: [guardSpare, pkSpare]; [prev, guard, pk]
-    b.add_op(OpSwap)?; // [prev, pk, guard]
-    b.add_op(OpToAltStack)?; // park guard; alt: [.., guard]; [prev, pk]
-    b.add_op(OpToAltStack)?; // park pk; alt: [.., guard, pk]; [prev]
-    b.add_op(OpDup)?; // [prev, prev]
-    b.add_op(OpFromAltStack)?; // pk; [prev, prev, pk]
-    b.add_op(OpSwap)?; // [prev, pk, prev]
+    // fallback: link(zero, pk) == guard. The guard stays parked; a previous
+    // copy parks briefly for cand1, and the pk spare rides main (parked only
+    // inside the fallback).
+    b.add_op(OpOver)?; // prev copy: [prev, pk, prevP]
+    b.add_op(OpToAltStack)?; // alt: [guard, prevP]; [prev, pk]
+    b.add_op(OpDup)?; // pk spare: [prev, pk, pkS]
+    b.add_op(OpFromAltStack)?; // prevP: [prev, pk, pkS, prevP]
     b.add_data(LINK_TAG)?;
-    b.add_op(OpSwap)?; // [prev, pk, tag, prev]
-    b.add_op(OpCat)?; // [prev, pk, tag‖prev]
-    b.add_op(OpSwap)?; // [prev, tag‖prev, pk]
-    b.add_op(OpCat)?; // [prev, tag‖prev‖pk]
-    b.add_op(OpBlake3)?; // [prev, cand]
-    b.add_op(OpFromAltStack)?; // guard; [prev, cand, guard]; alt: [guardSpare, pkSpare]
-    b.add_op(OpEqual)?; // [prev, bool]
+    b.add_op(OpSwap)?; // [prev, pk, pkS, tag, prevP]
+    b.add_op(OpCat)?; // [prev, pk, pkS, tag‖prevP]
+    b.add_op(OpSwap)?; // [prev, pk, tag‖prevP, pkS]
+    b.add_op(OpCat)?; // [prev, pkS, tag‖prevP‖pk]
+    b.add_op(OpBlake3)?; // [prev, pkS, cand1]
+    b.add_op(OpFromAltStack)?; // guard: [prev, pkS, cand1, guard]
+    b.add_op(OpDup)?;
+    b.add_op(OpToAltStack)?; // borrow-guard repark; [prev, pkS, cand1, guard]
+    b.add_op(OpEqual)?; // [prev, pkS, bool]
     b.add_op(OpIf)?;
-    b.add_op(OpFromAltStack)?; // discard the spare pk
-    b.add_op(OpDrop)?;
-    b.add_op(OpFromAltStack)?; // discard the spare guard
+    b.add_op(OpDrop)?; // [prev, pkS]
+    b.add_op(OpFromAltStack)?; // discard the borrowed guard
     b.add_op(OpDrop)?; // [prev]
     b.add_op(OpElse)?;
-    // Terminal fallback: link(zero, pk) == guard, zero from previous.
+    // Terminal fallback: link(zero, pk) == guard, zero = previous ⊕ previous.
+    b.add_op(OpToAltStack)?; // park pkS; alt: [guard, pkS]; [prev]
     b.add_op(OpDup)?;
     b.add_op(OpDup)?;
     b.add_op(OpXor)?; // [prev, zero]
     b.add_data(LINK_TAG)?;
     b.add_op(OpSwap)?; // [prev, tag, zero]
     b.add_op(OpCat)?; // [prev, tag‖zero]
-    b.add_op(OpFromAltStack)?; // spare pk
-    b.add_op(OpCat)?; // [prev, tag‖zero‖pk]
+    b.add_op(OpFromAltStack)?; // pkS: [prev, tag‖zero, pkS]
+    b.add_op(OpCat)?; // [prev, tag‖zero‖pkS]
     b.add_op(OpBlake3)?; // [prev, cand2]
-    b.add_op(OpFromAltStack)?; // spare guard
+    b.add_op(OpFromAltStack)?; // guard: [prev, cand2, guard]
     b.add_op(OpEqualVerify)?; // [prev]
     b.add_op(OpEndIf)?; // [prev]
 
@@ -341,7 +335,7 @@ fn emit_vault(b: &mut ScriptBuilder, guard: &Word, script_len: i64) -> ScriptBui
     b.add_op(OpSwap)?; // [0x20, prev]
     b.add_op(OpCat)?; // 0x20 ‖ previous
     b.add_data(&[OpToAltStack])?; // the prologue's first opcode byte
-    b.add_op(OpCat)?; // state' = 0x20 ‖ previous ‖ 0x6e
+    b.add_op(OpCat)?; // state' = 0x20 ‖ previous ‖ 0x6b (OpToAltStack)
     emit_successor_check(b, script_len, STATE_LEN, 0)?;
 
     b.add_op(OpTrue)?;
