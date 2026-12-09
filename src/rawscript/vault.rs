@@ -113,13 +113,26 @@ fn emit_structural(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
     b.add_op(Op0)?;
     b.add_op(OpNumEqualVerify)?; // lock time 0
 
-    b.add_op(Op0)?; // OpTxInputSeq yields the raw LE bytes, compare bytewise
-    b.add_op(OpTxInputSeq)?;
-    b.add_data(&[0u8; 8])?;
+    // seq == 0: OpTxInputSeq yields the raw LE bytes, so compare bytewise
+    // against a zero slice carved from the digest (digest ⊕ digest).
+    b.add_op(Op0)?; // the executing input's index
+    b.add_op(OpTxInputSeq)?; // [.., digest, seq8]
+    b.add_op(OpOver)?; // the digest is directly below
+    b.add_op(OpDup)?;
+    b.add_op(OpXor)?; // zero32
+    b.add_op(Op0)?;
+    b.add_i64(8)?;
+    b.add_op(OpSubstr)?; // zero8
     b.add_op(OpEqualVerify)?;
 
-    b.add_op(OpTxSubnetId)?;
-    b.add_data(&[0u8; 20])?;
+    // Native subnetwork: the same derived zero32, sliced to 20 bytes.
+    b.add_op(OpTxSubnetId)?; // [.., digest, subnet20]
+    b.add_op(OpOver)?;
+    b.add_op(OpDup)?;
+    b.add_op(OpXor)?; // zero32
+    b.add_op(Op0)?;
+    b.add_i64(20)?;
+    b.add_op(OpSubstr)?; // zero20
     b.add_op(OpEqualVerify)?; // native subnetwork
 
     b.add_op(OpTxGas)?;
@@ -241,10 +254,10 @@ fn emit_vault(b: &mut ScriptBuilder, guard: &Word, script_len: i64) -> ScriptBui
     b.add_op(OpToAltStack)?; // park prevS; alt: [prevS]
     b.add_op(OpSwap)?; // [.., prevL, prevS, guard]
     b.add_op(OpToAltStack)?; // park guard; alt: [prevS, guard]
-    // previous != zero, checked on the remaining prevS copy in place.
+    // prevS is nonzero: zero it in place and require the inequality.
     b.add_op(OpDup)?;
     b.add_op(OpDup)?;
-    b.add_op(OpXor)?; // zero
+    b.add_op(OpXor)?;
     b.add_op(OpEqual)?;
     b.add_op(OpNot)?;
     b.add_op(OpVerify)?; // [.., prevL, prevS]
@@ -360,24 +373,28 @@ mod tests {
 
     // -- oracle: one lane of the chain, engine vs Rust ------------------------
 
-    /// For every lane of the portable vector, the emitted lane fragment must
-    /// turn `(word, digit)` into `H^(15-digit)(word)` exactly as the Rust
-    /// verifier computes it.
+    /// For every lane of the portable vector and every digit value, the
+    /// emitted lane fragment must turn `(digit, word)` into
+    /// `H^(15-digit)(word)` exactly as the Rust verifier computes it. All
+    /// 16 digits are probed per lane so both nibble-extraction routes
+    /// (sign-padded div for the high nibble, AND-mask for the low one) are
+    /// exercised on real lanes.
     #[test]
     fn lane_fragment_matches_rust_chain_for_every_lane() {
-        let (_pk, transcript, sig) = fixture();
-        let digest = fixture_digest(&sig, &transcript);
-        let digits = fixture_digits(&digest);
+        let (_pk, _, sig) = fixture();
         for lane in 0..64usize {
             let word: Word = sig.proof[32 * lane..32 * lane + 32].try_into().unwrap();
-            let expected = blake3_chain(word, 15 - digits[lane]);
-            let mut b = ScriptBuilder::new();
-            b.add_data(&word).expect("push word");
-            b.add_i64(digits[lane] as i64).expect("push digit");
-            emit_lane(&mut b).expect("lane emits");
-            b.add_data(&expected).expect("push expected");
-            b.add_op(OpEqual).expect("equal");
-            run_script(&b.drain()).unwrap_or_else(|e| panic!("lane {lane}: {e}"));
+            for digit in 0..16u8 {
+                let expected = blake3_chain(word, 15 - digit);
+                let mut b = ScriptBuilder::new();
+                b.add_i64(digit as i64).expect("push digit");
+                b.add_data(&word).expect("push word");
+                emit_lane(&mut b).expect("lane emits");
+                b.add_data(&expected).expect("push expected");
+                b.add_op(OpEqual).expect("equal");
+                run_script(&b.drain())
+                    .unwrap_or_else(|e| panic!("lane {lane} digit {digit}: {e}"));
+            }
         }
     }
 
@@ -393,8 +410,8 @@ mod tests {
         let expected = blake3_chain(word, 15 - digits[lane]);
         for wrong in [digits[lane] + 1, digits[lane] + 15] {
             let mut b = ScriptBuilder::new();
-            b.add_data(&word).unwrap();
             b.add_i64(wrong as i64).unwrap();
+            b.add_data(&word).unwrap();
             emit_lane(&mut b).unwrap();
             b.add_data(&expected).unwrap();
             b.add_op(OpEqual).unwrap();

@@ -92,76 +92,117 @@ pub const P2SH_SPK_PREFIX: &[u8] = &[0x00, 0x00, 0xaa, 0x20];
 /// `Σ (h+l)·256^i`, whose residue mod 255 is the exact group sum (each
 /// coefficient ≤ 30, seven bytes ≤ 210, and 256 ≡ 1 mod 255). Groups are
 /// sign-padded to eight bytes so the script numbers stay nonnegative; the
-/// four-byte tail is zero-padded to seven first. The running total rides the
-/// altstack.
+/// four-byte tail is zero-padded to seven first.
+///
+/// Two shared constants ride the altstack the whole way, each borrowed by
+/// `FromAltStack Dup ToAltStack` at its use site: the running `total` (kept
+/// *under* the digest so the digest stays slicable) and the eight-byte
+/// low-nibble mask (pushed once instead of once per group; the final group
+/// consumes it without re-parking, leaving the altstack exactly as it
+/// found it). The per-group `mod 255` is hoisted to a single final
+/// reduction comparing against 225 — `480 mod 255` — valid because the
+/// five unreduced quotients sum below `2^56` and congruences add.
 pub fn emit_digit_sum(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
-    const MASK7: &[u8] = &[0x0f; 7];
-    b.add_op(Op0)?;
-    b.add_op(OpToAltStack)?; // total = 0
+    const MASK8: &[u8] = &[0x0f; 8];
+    // total = 0 under the digest: park the digest, seed, fetch it back.
+    b.add_op(OpToAltStack)?; // alt: [digest]
+    b.add_op(Op0)?; // [total = 0]
+    b.add_op(OpFromAltStack)?; // [total, digest]
+    b.add_data(MASK8)?;
+    b.add_op(OpToAltStack)?; // alt: [digest, mask8]; [total, digest]
 
-    for (start, end) in [(0i64, 7i64), (7, 14), (14, 21), (21, 28), (28, 32)] {
+    const GROUPS: [(i64, i64); 5] = [(0, 7), (7, 14), (14, 21), (21, 28), (28, 32)];
+    for (i, (start, end)) in GROUPS.into_iter().enumerate() {
+        let last = i + 1 == GROUPS.len();
         b.add_op(OpDup)?;
         b.add_i64(start)?;
         b.add_i64(end)?;
-        b.add_op(OpSubstr)?; // [.., digest, group]
+        b.add_op(OpSubstr)?; // [total, digest, group]
         if end - start < 7 {
             b.add_data(&[0u8; 3])?;
             b.add_op(OpCat)?; // pad the tail group to seven bytes
         }
         b.add_data(&[0u8])?;
         b.add_op(OpCat)?; // sign byte: nonnegative eight-byte number
-        b.add_op(OpDup)?;
-        b.add_data(MASK7)?;
-        b.add_data(&[0u8])?;
-        b.add_op(OpCat)?;
-        b.add_op(OpAnd)?; // [.., g8, low8]
+        b.add_op(OpDup)?; // [total, digest, g8, g8]
+        b.add_op(OpFromAltStack)?; // borrow mask8
+        if !last {
+            b.add_op(OpDup)?;
+            b.add_op(OpToAltStack)?; // re-park for the next group
+        }
+        b.add_op(OpAnd)?; // [total, digest, g8, low8]
         b.add_i64(15)?;
         b.add_op(OpMul)?;
         b.add_op(OpAdd)?;
         b.add_op(Op16)?;
-        b.add_op(OpDiv)?;
-        b.add_i64(255)?;
-        b.add_op(OpMod)?; // residue
-        b.add_op(OpFromAltStack)?;
-        b.add_op(OpAdd)?;
-        b.add_op(OpToAltStack)?;
+        b.add_op(OpDiv)?; // [total, digest, q]
+        // Fold q into the total under the digest: park, add, restore.
+        b.add_op(OpSwap)?; // [total, q, digest]
+        b.add_op(OpToAltStack)?; // alt: [mask8, digest]
+        b.add_op(OpAdd)?; // [total + q]
+        b.add_op(OpFromAltStack)?; // [total', digest]
     }
-    b.add_op(OpFromAltStack)?;
-    b.add_i64(480)?;
+    b.add_op(OpSwap)?; // [digest, total]
+    b.add_i64(255)?;
+    b.add_op(OpMod)?; // one final residue
+    b.add_i64(225)?; // == 480
     b.add_op(OpNumEqualVerify)?;
     Ok(())
 }
 
-/// Hash one lane: `[.., word, digit] -> [.., endpoint]` with `digit ∈ [0,16)`.
+/// Hash one lane: `[.., digit, word] -> [.., endpoint]` with `digit ∈ [0,16)`.
 ///
-/// The endpoint is `H^(15-digit)(word)`: four halving branches that hash
-/// `8/4/2/1` times while the digit stays below `8/4/2/1`, subtracting
-/// otherwise. Between hashes the digit parks on the altstack so every
-/// `OpBlake3` sees the word on top. This is `ots.ag`'s `endpoint` with the
-/// branch sense flipped to the verifier's forward direction (the signer's
-/// version hashes when the digit's bit is *set*; recovery hashes when clear).
+/// The endpoint is `H^(15-digit)(word)`. Four one-sided halving levels hash
+/// `8/4/2/1` times while the digit's residue stays below `8/4/2/1`, with an
+/// unconditional `mod` doing the reduction work the two-sided form once did
+/// in an `OpElse`. The digit rides *below* the word the whole way — `OpOver`
+/// reaches it at depth two, so it never parks on the altstack and every
+/// `OpBlake3` hashes the word in place. The last level consumes the digit:
+/// `OpSwap` lifts it above the word, `2 mod` keeps only its low bit, and the
+/// hash runs when that bit is clear (15 - digit is odd iff the digit is
+/// even). This is `ots.ag`'s `endpoint` with the branch sense flipped to the
+/// verifier's forward direction (the signer's version hashes when the
+/// digit's bit is *set*; recovery hashes when clear).
 pub fn emit_lane(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
-    for (bit, hashes) in [(8, 8u32), (4, 4), (2, 2)] {
-        b.add_op(OpDup)?;
-        b.add_i64(bit)?;
-        b.add_op(OpLessThan)?;
-        b.add_op(OpIf)?;
-        b.add_op(OpToAltStack)?; // park the digit
-        for _ in 0..hashes {
-            b.add_op(OpBlake3)?;
-        }
-        b.add_op(OpFromAltStack)?;
-        b.add_op(OpElse)?;
-        b.add_i64(bit)?;
-        b.add_op(OpSub)?;
-        b.add_op(OpEndIf)?;
+    // Level 8: hash while bit 3 is clear.
+    b.add_op(OpOver)?; // [.., d, w, d]
+    b.add_op(Op8)?;
+    b.add_op(OpLessThan)?; // [.., d, w, d < 8]
+    b.add_op(OpIf)?;
+    for _ in 0..8 {
+        b.add_op(OpBlake3)?;
     }
-    // The digit is now 0 or 1: hash once iff zero (15 - digit is odd iff the
-    // digit is even).
-    b.add_op(OpNot)?;
+    b.add_op(OpEndIf)?;
+    // Level 4: hash while bit 2 of d % 8 is clear.
+    b.add_op(OpOver)?;
+    b.add_op(Op8)?;
+    b.add_op(OpMod)?;
+    b.add_op(Op4)?;
+    b.add_op(OpLessThan)?; // [.., d, w, d % 8 < 4]
+    b.add_op(OpIf)?;
+    for _ in 0..4 {
+        b.add_op(OpBlake3)?;
+    }
+    b.add_op(OpEndIf)?;
+    // Level 2: hash while bit 1 of d % 4 is clear.
+    b.add_op(OpOver)?;
+    b.add_op(Op4)?;
+    b.add_op(OpMod)?;
+    b.add_op(Op2)?;
+    b.add_op(OpLessThan)?; // [.., d, w, d % 4 < 2]
     b.add_op(OpIf)?;
     b.add_op(OpBlake3)?;
+    b.add_op(OpBlake3)?;
     b.add_op(OpEndIf)?;
+    // Level 1: the digit itself. Swap it above the word (consuming it),
+    // keep the low bit, hash when it is clear.
+    b.add_op(OpSwap)?; // [.., w, d]
+    b.add_op(Op2)?;
+    b.add_op(OpMod)?; // [.., w, d % 2]
+    b.add_op(OpNot)?; // true iff the low bit is clear
+    b.add_op(OpIf)?;
+    b.add_op(OpBlake3)?;
+    b.add_op(OpEndIf)?; // [.., endpoint]
     Ok(())
 }
 
@@ -171,62 +212,63 @@ pub fn emit_lane(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
 
 /// Fold the parked witness words and the digest into the recovered public key.
 ///
-/// Stack on entry: `[digest]` with the altstack holding `[previous×3,
-/// w63, .., w0]` (`w0` on top — [`vault_sig_script`] parks the words after
-/// the witness). Leaves `[pk]`, consuming every word.
+/// Stack on entry: `[.., digest]` (the digest on top of whatever rides
+/// below it) with the altstack holding `[.., w63, .., w0]` (`w0` on top —
+/// [`vault_sig_script`] parks the words after the witness). Leaves
+/// `[.., pk]`, consuming the digest and every word.
 ///
-/// Two phases, each LIFO-clean (no element is ever fetched from under
-/// another — a lesson the first draft learned the hard way):
-///
-/// 1. **Lanes.** The digest stays on top of the main stack the whole time,
-///    with the finished endpoints accumulating *below* it. Each lane slices
-///    its nibble digit off the digest copy (sign-padded so bytes ≥ 0x80 stay
-///    unsigned), pops its word from the altstack, and hashes `[word, digit]`
-///    per [`emit_lane`]. A trailing swap restores the digest on top.
-/// 2. **Fold.** The endpoints park back (e0 last, so it pops first) and
-///    concatenate in lane order under the `KOC1/pk` tag:
-///    `blake3("KOC1/pk" ‖ e0 ‖ .. ‖ e63)`, byte-identical to `ots.rs`'s
-///    `verify_in_domain`.
+/// The digest rides the main stack the whole time with the finished
+/// endpoints accumulating *below* it. Each lane slices its nibble digit off
+/// the digest copy on top, pops its word from the altstack onto the digit,
+/// and hashes `[digit, word]` per [`emit_lane`]. The accumulate step parks
+/// the digest, concatenates the endpoint onto the running sum, and restores
+/// it — four opcodes instead of the old 64 trailing swaps plus a 64-deep
+/// park-and-refold at the end. The accumulator is seeded with the empty
+/// element (`Op0`), the identity of `OpCat`, parked under the digest once.
+/// The result is `blake3("KOC1/pk" ‖ e0 ‖ .. ‖ e63)`, byte-identical to
+/// `ots.rs`'s `verify_in_domain`.
 pub fn emit_recovery(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
+    // Seed the accumulator under the digest: "" (the OpCat identity).
+    b.add_op(Op0)?; // [.., digest, acc = ""]
+    b.add_op(OpSwap)?; // [.., acc, digest]
+
     for lane in 0..64u64 {
         let byte = (lane / 2) as i64;
-        // Digit: slice digest byte `lane/2`, sign-pad, halve by 16.
-        b.add_op(OpDup)?; // [.., digest, digest]
+        // Digit: slice digest byte `lane/2` off the digest copy on top.
+        b.add_op(OpDup)?; // [acc, digest, digest]
         b.add_i64(byte)?;
         b.add_i64(byte + 1)?;
-        b.add_op(OpSubstr)?; // [.., digest, byte]
-        // A lone byte >= 0x80 parses as a negative script number
-        // (sign-magnitude); the zero sign byte keeps it unsigned.
-        b.add_data(&[0u8])?;
-        b.add_op(OpCat)?;
-        // Lane 2k takes the high nibble of byte k, lane 2k+1 the low nibble.
-        b.add_op(Op16)?;
+        b.add_op(OpSubstr)?; // [acc, digest, byte]
         if lane % 2 == 0 {
+            // High nibble: sign-pad, then halve by 16. A lone byte >= 0x80
+            // parses as a negative script number (sign-magnitude); the zero
+            // sign byte keeps it unsigned. (The AND-mask shortcut is unsafe
+            // here: it would leave the 0x80 bit set for high nibbles.)
+            b.add_data(&[0u8])?;
+            b.add_op(OpCat)?;
+            b.add_op(Op16)?;
             b.add_op(OpDiv)?;
         } else {
-            b.add_op(OpMod)?;
+            // Low nibble: AND with a one-byte 0x0f mask. Safe exactly
+            // because the result is always <= 0x0f and can never carry the
+            // sign bit.
+            b.add_op(Op15)?; // pushes the one-byte element 0x0f
+            b.add_op(OpAnd)?;
         }
-        b.add_op(OpFromAltStack)?; // [.., digest, d, w]
-        b.add_op(OpSwap)?; // [.., digest, w, d]
-        emit_lane(b)?; // [.., digest, e]
-        b.add_op(OpSwap)?; // [.., e, digest]
-    }
-    b.add_op(OpDrop)?; // digest spent; main: [e0, .., e63]
-
-    // Fold: park all endpoints (e0 pops first), concatenate in lane order,
-    // then prepend the tag.
-    for _ in 0..64 {
-        b.add_op(OpToAltStack)?;
-    }
-    b.add_op(OpFromAltStack)?; // acc = e0
-    for _ in 0..63 {
-        b.add_op(OpFromAltStack)?; // [acc, e]
+        b.add_op(OpFromAltStack)?; // [acc, digest, d, w]
+        emit_lane(b)?; // [acc, digest, e]
+        // Accumulate under the digest: park it, cat, restore.
+        b.add_op(OpSwap)?; // [acc, e, digest]
+        b.add_op(OpToAltStack)?; // alt: [digest]
         b.add_op(OpCat)?; // [acc ‖ e]
+        b.add_op(OpFromAltStack)?; // [acc ‖ e, digest]
     }
+    b.add_op(OpDrop)?; // digest spent; [e0 ‖ .. ‖ e63]
+
     b.add_data(PK_TAG)?; // [acc, tag]
     b.add_op(OpSwap)?;
     b.add_op(OpCat)?; // [tag ‖ e0 ‖ .. ‖ e63]
-    b.add_op(OpBlake3)?; // [pk]
+    b.add_op(OpBlake3)?; // [.., pk]
     Ok(())
 }
 
@@ -253,14 +295,15 @@ pub fn emit_successor_check(
     auth_out: i64,
 ) -> ScriptBuilderResult<()> {
     // [.., new_state] -> carve the suffix out of our own revealed bytes.
+    // The duplicated siglen doubles as the end bound, so the length
+    // constant is pushed once: start = siglen - L, end = siglen.
     b.add_op(OpTxInputIndex)?; // [.., new_state, idx]
     b.add_op(OpDup)?; // [.., new_state, idx, idx]
-    b.add_op(OpTxInputScriptSigLen)?; // [.., new_state, idx, idx, siglen]
-    b.add_i64(script_len)?; // [.., new_state, idx, idx, siglen, L]
-    b.add_op(OpSub)?; // [.., new_state, idx, start]
-    b.add_op(OpDup)?; // [.., new_state, idx, start, start]
-    b.add_i64(script_len)?; // [.., new_state, idx, start, start, L]
-    b.add_op(OpAdd)?; // [.., new_state, idx, start, end]
+    b.add_op(OpTxInputScriptSigLen)?; // [.., new_state, idx, siglen]
+    b.add_op(OpDup)?; // [.., new_state, idx, siglen, siglen]
+    b.add_i64(script_len)?; // [.., new_state, idx, siglen, siglen, L]
+    b.add_op(OpSub)?; // [.., new_state, idx, siglen, start]
+    b.add_op(OpSwap)?; // [.., new_state, idx, start, siglen]
     b.add_op(OpTxInputScriptSigSubstr)?; // [.., new_state, own]
     // suffix = own[S..]; own itself is spent, so slice directly.
     b.add_i64(state_len)?; // [.., new_state, own, S]
