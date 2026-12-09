@@ -90,15 +90,15 @@ fn emit_inbox(b: &mut ScriptBuilder, vault_id: &Word) -> ScriptBuilderResult<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ots::SigningKey;
+    use crate::ots::link;
+    use crate::rawscript::push_bytes;
     use crate::rawscript::receive::build_receive_vault_redeem;
     use crate::rawscript::test_util::{covenant_input, genesis_tx, verify_tx};
-    use crate::rawscript::push_bytes;
-    use crate::ots::link;
-    use crate::ots::SigningKey;
+    use kaspa_consensus_core::tx::TransactionId;
     use kaspa_consensus_core::tx::{
         CovenantBinding, Transaction, TransactionOutpoint, TransactionOutput, UtxoEntry,
     };
-    use kaspa_consensus_core::tx::TransactionId;
     use kaspa_txscript::pay_to_script_hash_script;
 
     /// A sweep pairs the inbox (input 0, unbound) with the vault it credits
@@ -113,12 +113,17 @@ mod tests {
         let min_receive = 100_000_000u64;
 
         let vault_spk = pay_to_script_hash_script(&build_receive_vault_redeem(&head, min_receive));
-        let (_, vault_utxo, vault_point) =
-            genesis_tx(TransactionOutpoint::new(TransactionId::from_bytes([0x71; 32]), 3), 700_000_000, vault_spk.clone());
+        let (_, vault_utxo, vault_point) = genesis_tx(
+            TransactionOutpoint::new(TransactionId::from_bytes([0x71; 32]), 3),
+            700_000_000,
+            vault_spk.clone(),
+        );
         let vault_id = vault_utxo.covenant_id.unwrap();
 
         // The inbox: an ordinary P2SH output of its own.
-        let inbox_spk = pay_to_script_hash_script(&build_inbox_redeem(&vault_id.as_bytes().try_into().unwrap()));
+        let inbox_spk = pay_to_script_hash_script(&build_inbox_redeem(
+            &vault_id.as_bytes().try_into().unwrap(),
+        ));
         let inbox_point = TransactionOutpoint::new(TransactionId::from_bytes([0x72; 32]), 9);
         let deposit = 400_000_000u64;
 
@@ -126,7 +131,13 @@ mod tests {
         let mut tx = Transaction::new(
             1,
             vec![
-                covenant_input(inbox_point, push_bytes(&build_inbox_redeem(&vault_id.as_bytes().try_into().unwrap())), 1),
+                covenant_input(
+                    inbox_point,
+                    push_bytes(&build_inbox_redeem(
+                        &vault_id.as_bytes().try_into().unwrap(),
+                    )),
+                    1,
+                ),
                 covenant_input(
                     vault_point,
                     {
@@ -157,6 +168,9 @@ mod tests {
         let mut low = tx.clone();
         low.outputs[0].value = 700_000_000 + deposit - 1;
         low.finalize();
-        assert!(verify_tx(&low, &entries).is_err(), "accepted an under-credit");
+        assert!(
+            verify_tx(&low, &entries).is_err(),
+            "accepted an under-credit"
+        );
     }
 }

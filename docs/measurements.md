@@ -38,13 +38,26 @@ The raw script family in [src/rawscript](../src/rawscript) measures it. The fami
 
 | Metric | Compiled | Raw | Raw share |
 | --- | ---: | ---: | ---: |
-| KOC1 redeem script | 6,586 B | 3,867 B | 58.7% |
-| KOC1 full input script | 8,711 B | 6,114 B | 70.2% |
-| KOC1 executed VM units | 178,511 | 133,943 | 75.0% |
-| KOC2 vault redeem script | 7,073 B | 4,431 B | 62.7% |
-| KOC2 receipt redeem script | 135 B | 118 B | 87.4% |
+| KOC1 redeem script | 6,586 B | 4,157 B | 63.1% |
+| KOC1 full input script | 8,711 B | 6,338 B | 72.8% |
+| KOC1 executed VM units | 178,511 | 136,110 | 76.2% |
+| KOC2 vault redeem script | 7,073 B | 4,826 B | 68.2% |
+| KOC2 receipt redeem script | 135 B | 122 B | 90.4% |
 
-Hand assembly saves 2,719 KOC1 redeem bytes, 41.3%, well inside the bound. The saving is choreography, not protocol. Argent's actor ABI keeps a typed virtual stack, so reading a non-top local costs an index push plus `OpPick` and rebinding costs `OpNip` or `OpRoll` plus `OpDrop`; 27% of the compiled KOC1 instructions are this shuffling, spread evenly across the script. The raw scripts park each value on the altstack once and pop it in reverse-fetch order, keep operands in place instead of re-copying them, fold each lane result in as it is produced, and derive repeated literals from values already on the stack. The `OpBlake3` hashes and the halving comparisons are identical in both families. Executed units fall by a similar factor because indexing cost scales with depth.
+The raw figures include the hardening pass that brings the raw family to
+parity with the Argent checks: each signed witness field travels exactly
+once and is duplicated inside the script (the transcript, link and
+successor all consume the same bytes the signature covers), the pay path
+carries the full `native_spend` requires with `min_receive > 0` and
+`amount > 0`, the receipt terminates its covenant lineage, the digit sum
+reduces per group and compares exactly 480, every proof word is width-
+checked per lane (`OpSize == 32`, ~1 VM unit per lane), and the
+signature-script length is pinned against non-minimal push re-encodings.
+Those checks account for the ~290 redeem bytes and ~2,200 VM units over
+the pre-hardening raw figures; a single masked region compare covering
+the same width property was measured at ~16,700 VM units and replaced.
+
+Hand assembly saves 2,429 KOC1 redeem bytes, 36.9%, well inside the bound. The saving is choreography, not protocol. Argent's actor ABI keeps a typed virtual stack, so reading a non-top local costs an index push plus `OpPick` and rebinding costs `OpNip` or `OpRoll` plus `OpDrop`; 27% of the compiled KOC1 instructions are this shuffling, spread evenly across the script. The raw scripts park each value on the altstack once and pop it in reverse-fetch order, keep operands in place instead of re-copying them, fold each lane result in as it is produced, and derive repeated literals from values already on the stack. The `OpBlake3` hashes and the halving comparisons are identical in both families. Executed units fall by a similar factor because indexing cost scales with depth.
 
 The family covers the KOC1 vault, the KOC2 receive modes and the KOC2 deposit Inbox, with full-transaction engine tests and known-answer oracles against the Rust reference. The same saving is reachable inside the Silverscript compiler instead of by hand: [Stack-slot allocator proposal](silverscript-stack-allocator.md).
 

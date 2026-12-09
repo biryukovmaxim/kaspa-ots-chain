@@ -99,9 +99,10 @@ pub const P2SH_SPK_PREFIX: &[u8] = &[0x00, 0x00, 0xaa, 0x20];
 /// *under* the digest so the digest stays slicable) and the eight-byte
 /// low-nibble mask (pushed once instead of once per group; the final group
 /// consumes it without re-parking, leaving the altstack exactly as it
-/// found it). The per-group `mod 255` is hoisted to a single final
-/// reduction comparing against 225 — `480 mod 255` — valid because the
-/// five unreduced quotients sum below `2^56` and congruences add.
+/// found it). Each group quotient is reduced `mod 255` before folding, and
+/// the final total compares against 480 exactly: the per-group reduction
+/// is what makes the residue the exact nibble sum (≤ 210), so the constant-
+/// sum argument holds and no other total (225, 735) can satisfy the check.
 pub fn emit_digit_sum(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
     const MASK8: &[u8] = &[0x0f; 8];
     // total = 0 under the digest: park the digest, seed, fetch it back.
@@ -136,6 +137,8 @@ pub fn emit_digit_sum(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
         b.add_op(OpAdd)?;
         b.add_op(Op16)?;
         b.add_op(OpDiv)?; // [total, digest, q]
+        b.add_i64(255)?;
+        b.add_op(OpMod)?; // exact group sum, <= 210
         // Fold q into the total under the digest: park, add, restore.
         b.add_op(OpSwap)?; // [total, q, digest]
         b.add_op(OpToAltStack)?; // alt: [mask8, digest]
@@ -143,9 +146,7 @@ pub fn emit_digit_sum(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
         b.add_op(OpFromAltStack)?; // [total', digest]
     }
     b.add_op(OpSwap)?; // [digest, total]
-    b.add_i64(255)?;
-    b.add_op(OpMod)?; // one final residue
-    b.add_i64(225)?; // == 480
+    b.add_i64(480)?;
     b.add_op(OpNumEqualVerify)?;
     Ok(())
 }
@@ -256,6 +257,15 @@ pub fn emit_recovery(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
             b.add_op(OpAnd)?;
         }
         b.add_op(OpFromAltStack)?; // [acc, digest, d, w]
+        // The word must be exactly 32 bytes, Argent's
+        // `require(proof.length == 2048)`, checked per element instead of
+        // per packed proof: an unhashed (digit-15) lane appends its word
+        // raw, so unchecked widths would make the recovered key depend on
+        // attacker-chosen element boundaries. One size check per lane
+        // covers every push encoding (minimal or not).
+        b.add_op(OpSize)?; // [acc, digest, d, w, len]
+        b.add_i64(32)?;
+        b.add_op(OpNumEqualVerify)?; // [acc, digest, d, w]
         emit_lane(b)?; // [acc, digest, e]
         // Accumulate under the digest: park it, cat, restore.
         b.add_op(OpSwap)?; // [acc, e, digest]
@@ -327,8 +337,8 @@ pub(crate) mod test_util {
     use kaspa_consensus_core::{
         hashing::sighash::SigHashReusedValuesUnsync,
         tx::{
-            CovenantBinding, PopulatedTransaction, ScriptPublicKey, Transaction,
-            TransactionInput, TransactionOutpoint, TransactionOutput, UtxoEntry,
+            CovenantBinding, PopulatedTransaction, ScriptPublicKey, Transaction, TransactionInput,
+            TransactionOutpoint, TransactionOutput, UtxoEntry,
         },
     };
     use kaspa_txscript::{
@@ -339,7 +349,11 @@ pub(crate) mod test_util {
     /// Node SPK serialization: big-endian version then script. Matches the
     /// engine's `SpkEncoding` and `OpTxOutputSpk` output byte for byte.
     pub fn spk_bytes(spk: &ScriptPublicKey) -> Vec<u8> {
-        spk.version().to_be_bytes().into_iter().chain(spk.script().iter().copied()).collect()
+        spk.version()
+            .to_be_bytes()
+            .into_iter()
+            .chain(spk.script().iter().copied())
+            .collect()
     }
 
     /// A trivial always-true P2SH destination for fixtures.
@@ -368,12 +382,19 @@ pub(crate) mod test_util {
         value: u64,
         spk: ScriptPublicKey,
     ) -> (Transaction, UtxoEntry, TransactionOutpoint) {
-        let out = TransactionOutput { value, script_public_key: spk, covenant: None };
+        let out = TransactionOutput {
+            value,
+            script_public_key: spk,
+            covenant: None,
+        };
         let id = kaspa_consensus_core::hashing::covenant_id::covenant_id(
             outpoint,
             [(0u32, &out)].into_iter(),
         );
-        let out = TransactionOutput { covenant: Some(CovenantBinding::new(0, id)), ..out };
+        let out = TransactionOutput {
+            covenant: Some(CovenantBinding::new(0, id)),
+            ..out
+        };
         let mut tx = Transaction::new(
             1,
             vec![true_input(outpoint)],
@@ -407,8 +428,9 @@ pub(crate) mod test_util {
         let cache = Cache::new(0);
         let reused = SigHashReusedValuesUnsync::new();
         for (index, input) in tx.inputs.iter().enumerate() {
-            let ctx =
-                EngineCtx::new(&cache).with_reused(&reused).with_covenants_ctx(&covenants);
+            let ctx = EngineCtx::new(&cache)
+                .with_reused(&reused)
+                .with_covenants_ctx(&covenants);
             let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
                 &populated,
                 input,

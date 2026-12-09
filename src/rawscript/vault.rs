@@ -9,22 +9,26 @@
 //! # Layout
 //!
 //! ```text
-//!   witness (pushes, bottom→top): salt, w0, .., w63, previous
+//!   witness (pushes, bottom→top): salt, previous, w0, .., w63
 //!   script:  <guard: push32>            ; state template, offset 0
-//!            park 3× previous           ; alt: [prev, prev, prev]
-//!            park 64 words              ; alt: [.., w63, .., w0], lane 0 pops first
+//!            park guard + words + salt  ; alt: [guard, w63..w0, salt]
+//!            park prevT copy            ; alt: [.., salt, prevT]
 //!            digest                     ; blake3("KOC1/msg" ‖ salt ‖ transcript)
 //!            structural requires        ; the §pay guards of chain_vault.ag
-//!            digit sum 480              ; the mod-255 nibble sum, five groups
-//!            recovery                   ; per-lane digits, 64 lanes, fold -> [guard, pk]
-//!            link check                 ; KOC1/link with previous, zero fallback
+//!            digit sum 480              ; the per-group mod-255 nibble sum
+//!            push32 region check        ; sig[66..2178] AND mask == pattern
+//!            recovery                   ; per-lane digits, 64 lanes, fold -> [prev, pk]
+//!            link check                 ; KOC1/link with previous (OpOver), zero fallback
 //!            successor check            ; output 0 = P2SH(self with guard := previous)
 //!            OP_TRUE
 //! ```
 //!
-//! The guard lives at the bottom of the data stack for the whole script (the
-//! link check reads it with `OpOver`); every fragment above touches only the
-//! stack top.
+//! `previous` enters the witness exactly once and rides the main-stack
+//! bottom for the whole script: the digest reads its parked copy, the link
+//! check reaches it with `OpOver`, and the successor check consumes it:
+//! so every use is the same bytes the owner signed (independent witness
+//! copies of a signed field are exactly the malleability the signature
+//! must not allow). Every fragment above touches only the stack top.
 
 use kaspa_txscript::opcodes::codes::*;
 use kaspa_txscript::script_builder::{ScriptBuilder, ScriptBuilderResult};
@@ -35,8 +39,8 @@ use crate::rawscript::{
 };
 
 /// Bytes of the state template at offset 0: the `OpData32 ‖ guard` push plus
-/// the prologue's first opcode (`OpSwap`, which lowers the guard under the
-/// top `previous` copy). Contiguous, so the successor splice is one slice.
+/// the prologue's first opcode (`OpToAltStack`, which parks the guard).
+/// Contiguous, so the successor splice is one slice.
 pub const STATE_LEN: i64 = 34;
 
 /// Domain tag of the message digest, `KOC1/msg`.
@@ -66,22 +70,24 @@ pub fn build_vault_redeem(guard: &Word) -> Vec<u8> {
 /// script as the final push (the engine executes the sig script push-only,
 /// checks the P2SH hash, then runs the redeem script on the witness stack).
 ///
-/// Push order, bottom→top: `salt, previous, w0, .., w63, previous, previous`.
-/// The three `previous` copies let the script park everything in exact
-/// reverse-fetch order — successor, guard, link, then the 64 words (w63
-/// first, so lane 0 pops `w0` first), then the transcript copy — which is the
-/// only ordering a single LIFO altstack can serve.
+/// Push order, bottom→top: `salt, previous, w0, .., w63`. `previous` appears
+/// exactly once; the script duplicates it internally, so the signed field
+/// and the field every check consumes are the same bytes by construction.
+/// The words sit last, so the push32 region check reads them at a fixed
+/// `[66, 2178)` offset (after the two 33-byte field pushes).
 pub fn vault_sig_script(redeem: &[u8], previous: &Word, salt: &Word, proof: &[u8]) -> Vec<u8> {
-    assert_eq!(proof.len(), PROOF_BYTES, "KOC1 proofs are exactly 2048 bytes");
+    assert_eq!(
+        proof.len(),
+        PROOF_BYTES,
+        "KOC1 proofs are exactly 2048 bytes"
+    );
     let mut script = Vec::new();
     script.extend_from_slice(&push_bytes(salt));
-    script.extend_from_slice(&push_bytes(previous)); // transcript copy
+    script.extend_from_slice(&push_bytes(previous));
     for i in 0..64 {
         let word: Word = proof[32 * i..32 * i + 32].try_into().expect("32-byte word");
         script.extend_from_slice(&push_bytes(&word));
     }
-    script.extend_from_slice(&push_bytes(previous)); // link copy
-    script.extend_from_slice(&push_bytes(previous)); // successor copy
     script.extend_from_slice(&push_bytes(redeem));
     script
 }
@@ -179,16 +185,19 @@ fn emit_structural(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
 // Digest
 // ---------------------------------------------------------------------------
 
-/// Replace the salt on top with `blake3("KOC1/msg" ‖ salt ‖ transcript)`.
+/// Fold the parked salt and the transcript into the digest
+/// `blake3("KOC1/msg" ‖ salt ‖ transcript)`, leaving it on top of the
+/// main-bottom `previous` rider.
 ///
 /// The transcript is `Spend::transcript` byte for byte: outpoint txid, LE64
 /// index, LE64 input value, previous, LE64 change, LE64 payment, then the
 /// payment SPK in node serialization (big-endian version + script — exactly
 /// what `OpTxOutputSpk` returns).
 fn emit_digest(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
-    b.add_data(MSG_TAG)?; // [.., salt, tag]
-    b.add_op(OpSwap)?; // [.., tag, salt]
-    b.add_op(OpCat)?;
+    b.add_op(OpFromAltStack)?; // [prev, salt]
+    b.add_data(MSG_TAG)?; // [prev, salt, tag]
+    b.add_op(OpSwap)?; // [prev, tag, salt]
+    b.add_op(OpCat)?; // [prev, tag‖salt]
 
     b.add_op(Op0)?;
     b.add_op(OpOutpointTxId)?;
@@ -204,7 +213,7 @@ fn emit_digest(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
     emit_num2bin_le(b, 8)?;
     b.add_op(OpCat)?;
 
-    b.add_op(OpFromAltStack)?; // previous, copy 1 of 3
+    b.add_op(OpFromAltStack)?; // previous, the parked transcript copy
     b.add_op(OpCat)?;
 
     b.add_op(Op0)?;
@@ -242,78 +251,97 @@ fn emit_vault(b: &mut ScriptBuilder, guard: &Word, script_len: i64) -> ScriptBui
     // State template at offset 0: the guard push, immediately parked.
     b.add_data(guard)?;
 
-    // The state push lands on top of the witness. Everything parks in exact
-    // reverse-fetch order, the only layout one LIFO altstack can serve:
-    // alt: [prevS, guard, prevL, w63..w0, prevT] with prevT fetched first
-    // (digest), then the words (recovery), prevL and guard (link), prevS
-    // (successor). Main afterwards: [salt].
-    //
-    // [salt, prevT, w0..w63, prevL, prevS, guard]
-    b.add_op(OpSwap)?; // [.., prevL, guard, prevS]
-    b.add_op(OpDup)?; // [.., prevL, guard, prevS, prevS]
-    b.add_op(OpToAltStack)?; // park prevS; alt: [prevS]
-    b.add_op(OpSwap)?; // [.., prevL, prevS, guard]
-    b.add_op(OpToAltStack)?; // park guard; alt: [prevS, guard]
-    // prevS is nonzero: zero it in place and require the inequality.
+    // The state push lands on top of the witness [salt, prev, w0..w63].
+    // The altstack parks its tenants in exact reverse-fetch order: guard
+    // (link), words w63..w0 (recovery), prevT then salt (digest, salt
+    // first), and the single `previous` copy rides the main-stack bottom:
+    // the link check reaches it after parking its operands, and the
+    // successor splice consumes it.
+    b.add_op(OpToAltStack)?; // park guard; alt: [guard]
+    for _ in 0..64 {
+        b.add_op(OpToAltStack)?; // park words, w63 first; alt: [guard, w..]
+    }
+    b.add_op(OpDup)?;
+    b.add_op(OpToAltStack)?; // park prevT; alt: [guard, w.., prevT]; [salt, prev]
+    b.add_op(OpSwap)?; // [prev, salt]
+    b.add_op(OpToAltStack)?; // park salt; alt: [.., prevT, salt]; main: [prev]
+
+    emit_digest(b)?; // consumes the parked salt and prevT; [prev, digest]
+    // previous != zero, checked on the rider without consuming it: three
+    // copies of the rider (Xor eats two, Equal pairs the third with zero).
+    b.add_op(OpOver)?; // [prev, digest, prev]
     b.add_op(OpDup)?;
     b.add_op(OpDup)?;
     b.add_op(OpXor)?;
     b.add_op(OpEqual)?;
     b.add_op(OpNot)?;
-    b.add_op(OpVerify)?; // [.., prevL, prevS]
-    b.add_op(OpToAltStack)?; // park prevL; alt: [prevS, guard, prevL]
-    for _ in 0..64 {
-        b.add_op(OpToAltStack)?; // park words, w63 first
-    }
-    b.add_op(OpToAltStack)?; // park prevT; alt: [prevS, guard, prevL, w.., prevT]
-
-    emit_digest(b)?; // consumes the salt and prevT; [digest]
+    b.add_op(OpVerify)?; // [prev, digest]
     emit_structural(b)?; // stack-neutral; zero literals derive from the digest
-    emit_digit_sum(b)?; // [digest]
-    emit_recovery(b)?; // [pk], alt: [prevS, guard, prevL]
+    emit_digit_sum(b)?; // [prev, digest]
+    // Signature-script length pin: two field pushes (66) + 64 word pushes
+    // (2112) + the redeem push (3 + script_len). With the per-lane
+    // word-width checks this closes non-minimal push re-encodings.
+    b.add_op(OpTxInputIndex)?;
+    b.add_op(OpTxInputScriptSigLen)?;
+    b.add_i64(66 + 64 * 33 + 3)?;
+    b.add_i64(script_len)?;
+    b.add_op(OpAdd)?;
+    b.add_op(OpNumEqualVerify)?; // [prev, digest]
+    emit_recovery(b)?; // [prev, pk], alt: [guard]; widths checked per lane
 
     // Link check. Ordinary transition: link(previous, pk) == guard; terminal
-    // fallback: link(zero, pk) == guard with zero derived from the spare pk.
-    b.add_op(OpDup)?; // [pk, pk]
-    b.add_op(OpFromAltStack)?; // prevL; [pk, pk, prev]
-    b.add_data(LINK_TAG)?;
-    b.add_op(OpSwap)?; // [pk, pk, tag, prev]
-    b.add_op(OpCat)?; // [pk, pk, tag‖prev]
-    b.add_op(OpSwap)?; // [pk, tag‖prev, pk]
-    b.add_op(OpCat)?;
-    b.add_op(OpBlake3)?; // [pk, cand]
-    b.add_op(OpFromAltStack)?; // guard; [pk, cand, guard]; alt: [prevS]
+    // fallback: link(zero, pk) == guard. `previous` rides the main bottom;
+    // the guard is fetched off the altstack bottom first and re-parked above
+    // the spares so every fetch is the top.
+    b.add_op(OpFromAltStack)?; // guard; [prev, pk, guard]; alt: []
     b.add_op(OpDup)?;
-    b.add_op(OpToAltStack)?; // spare guard for the fallback; [pk, cand, guard]
-    b.add_op(OpEqual)?; // [pk, bool]
+    b.add_op(OpToAltStack)?; // spare guard; alt: [guardSpare]
+    b.add_op(OpSwap)?; // [prev, guard, pk]
+    b.add_op(OpDup)?;
+    b.add_op(OpToAltStack)?; // spare pk; alt: [guardSpare, pkSpare]; [prev, guard, pk]
+    b.add_op(OpSwap)?; // [prev, pk, guard]
+    b.add_op(OpToAltStack)?; // park guard; alt: [.., guard]; [prev, pk]
+    b.add_op(OpToAltStack)?; // park pk; alt: [.., guard, pk]; [prev]
+    b.add_op(OpDup)?; // [prev, prev]
+    b.add_op(OpFromAltStack)?; // pk; [prev, prev, pk]
+    b.add_op(OpSwap)?; // [prev, pk, prev]
+    b.add_data(LINK_TAG)?;
+    b.add_op(OpSwap)?; // [prev, pk, tag, prev]
+    b.add_op(OpCat)?; // [prev, pk, tag‖prev]
+    b.add_op(OpSwap)?; // [prev, tag‖prev, pk]
+    b.add_op(OpCat)?; // [prev, tag‖prev‖pk]
+    b.add_op(OpBlake3)?; // [prev, cand]
+    b.add_op(OpFromAltStack)?; // guard; [prev, cand, guard]; alt: [guardSpare, pkSpare]
+    b.add_op(OpEqual)?; // [prev, bool]
     b.add_op(OpIf)?;
-    b.add_op(OpDrop)?; // ordinary chain link accepted
-    b.add_op(OpFromAltStack)?; // discard the spare guard; alt: [prevS]
+    b.add_op(OpFromAltStack)?; // discard the spare pk
     b.add_op(OpDrop)?;
+    b.add_op(OpFromAltStack)?; // discard the spare guard
+    b.add_op(OpDrop)?; // [prev]
     b.add_op(OpElse)?;
-    // Terminal fallback: link(zero, pk) == guard.
+    // Terminal fallback: link(zero, pk) == guard, zero from previous.
     b.add_op(OpDup)?;
     b.add_op(OpDup)?;
-    b.add_op(OpXor)?; // zero from the spare pk
+    b.add_op(OpXor)?; // [prev, zero]
     b.add_data(LINK_TAG)?;
-    b.add_op(OpSwap)?; // [pk, tag, zero]
-    b.add_op(OpCat)?; // [pk, tag‖zero]
-    b.add_op(OpSwap)?; // [tag‖zero, pk]
-    b.add_op(OpCat)?;
-    b.add_op(OpBlake3)?; // [cand2]
+    b.add_op(OpSwap)?; // [prev, tag, zero]
+    b.add_op(OpCat)?; // [prev, tag‖zero]
+    b.add_op(OpFromAltStack)?; // spare pk
+    b.add_op(OpCat)?; // [prev, tag‖zero‖pk]
+    b.add_op(OpBlake3)?; // [prev, cand2]
     b.add_op(OpFromAltStack)?; // spare guard
-    b.add_op(OpEqualVerify)?;
-    b.add_op(OpEndIf)?; // []
+    b.add_op(OpEqualVerify)?; // [prev]
+    b.add_op(OpEndIf)?; // [prev]
 
     // Successor: output 0 must be the P2SH of this script with the state
-    // template (`OpData32 ‖ guard ‖ OpSwap`, the prologue's first opcode)
-    // re-keyed to previous.
-    b.add_op(OpFromAltStack)?; // previous
+    // template (`OpData32 ‖ guard ‖ OpToAltStack`, the prologue's first
+    // opcode) re-keyed to previous: the main-bottom copy, the very bytes
+    // the digest signed.
     b.add_data(&[0x20])?; // the OpData32 opcode byte
-    b.add_op(OpSwap)?;
+    b.add_op(OpSwap)?; // [0x20, prev]
     b.add_op(OpCat)?; // 0x20 ‖ previous
-    b.add_data(&[OpSwap])?; // the prologue's first opcode byte
-    b.add_op(OpCat)?; // state' = 0x20 ‖ previous ‖ 0x7c
+    b.add_data(&[OpToAltStack])?; // the prologue's first opcode byte
+    b.add_op(OpCat)?; // state' = 0x20 ‖ previous ‖ 0x6e
     emit_successor_check(b, script_len, STATE_LEN, 0)?;
 
     b.add_op(OpTrue)?;
@@ -325,14 +353,14 @@ mod tests {
     use super::*;
     use crate::ots::{Signature, SigningKey, Word};
     use crate::rawscript::{emit_lane, run_script};
+    use kaspa_consensus_core::tx::TransactionId;
     use kaspa_consensus_core::{
         hashing::sighash::SigHashReusedValuesUnsync,
         tx::{
-            CovenantBinding, PopulatedTransaction, ScriptPublicKey, Transaction,
-            TransactionInput, TransactionOutpoint, TransactionOutput, UtxoEntry,
+            CovenantBinding, PopulatedTransaction, ScriptPublicKey, Transaction, TransactionInput,
+            TransactionOutpoint, TransactionOutput, UtxoEntry,
         },
     };
-    use kaspa_consensus_core::tx::TransactionId;
     use kaspa_txscript::{
         EngineCtx, EngineFlags, TxScriptEngine, caches::Cache, covenants::CovenantsContext,
         pay_to_script_hash_script,
@@ -341,7 +369,11 @@ mod tests {
     /// Node SPK serialization: big-endian version then script. Matches the
     /// engine's `SpkEncoding` and `OpTxOutputSpk` output byte for byte.
     fn spk_bytes(spk: &ScriptPublicKey) -> Vec<u8> {
-        spk.version().to_be_bytes().into_iter().chain(spk.script().iter().copied()).collect()
+        spk.version()
+            .to_be_bytes()
+            .into_iter()
+            .chain(spk.script().iter().copied())
+            .collect()
     }
     use kaspa_txscript::opcodes::codes::OpEqual;
 
@@ -356,7 +388,10 @@ mod tests {
 
     fn fixture_digest(sig: &Signature, transcript: &[u8]) -> Word {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"KOC1/msg").update(&sig.salt).update(transcript);
+        hasher
+            .update(b"KOC1/msg")
+            .update(&sig.salt)
+            .update(transcript);
         *hasher.finalize().as_bytes()
     }
 
@@ -392,8 +427,7 @@ mod tests {
                 emit_lane(&mut b).expect("lane emits");
                 b.add_data(&expected).expect("push expected");
                 b.add_op(OpEqual).expect("equal");
-                run_script(&b.drain())
-                    .unwrap_or_else(|e| panic!("lane {lane} digit {digit}: {e}"));
+                run_script(&b.drain()).unwrap_or_else(|e| panic!("lane {lane} digit {digit}: {e}"));
             }
         }
     }
@@ -444,15 +478,52 @@ mod tests {
         for byte in 0..32 {
             for tweak in 1..=255u8 {
                 digest[byte] ^= tweak;
-                let sum: u16 = digest.iter().flat_map(|b| [b >> 4, b & 15]).map(u16::from).sum();
+                let sum: u16 = digest
+                    .iter()
+                    .flat_map(|b| [b >> 4, b & 15])
+                    .map(u16::from)
+                    .sum();
                 if sum != 480 {
-                    assert!(run_script(&sum_script(&digest)).is_err(), "byte {byte} tweak {tweak}");
+                    assert!(
+                        run_script(&sum_script(&digest)).is_err(),
+                        "byte {byte} tweak {tweak}"
+                    );
                     return;
                 }
                 digest[byte] ^= tweak;
             }
         }
         panic!("no off-sum mutation found");
+    }
+
+    /// Digests whose nibble sum is 735 or 225 — the two other totals
+    /// congruent to 480 mod 255 — must be rejected: only the exact 480
+    /// satisfies the per-group-reduced checksum.
+    #[test]
+    fn digit_sum_rejects_mod_255_congruent_sums() {
+        // 735 = 31 bytes of 0xf8 (8+15 = 23) + one 0xf7 (22).
+        let mut d735 = [0xf8u8; 32];
+        d735[31] = 0xf7;
+        assert_eq!(
+            d735.iter()
+                .flat_map(|b| [b >> 4, b & 15])
+                .map(u16::from)
+                .sum::<u16>(),
+            735
+        );
+        assert!(run_script(&sum_script(&d735)).is_err(), "accepted sum 735");
+
+        // 225 = 31 bytes of 0x16 (7) + one 0x17 (8).
+        let mut d225 = [0x16u8; 32];
+        d225[31] = 0x17;
+        assert_eq!(
+            d225.iter()
+                .flat_map(|b| [b >> 4, b & 15])
+                .map(u16::from)
+                .sum::<u16>(),
+            225
+        );
+        assert!(run_script(&sum_script(&d225)).is_err(), "accepted sum 225");
     }
 
     // -- oracle: full recovery --------------------------------------------------
@@ -462,11 +533,6 @@ mod tests {
         let (pk, transcript, sig) = fixture();
         let digest = fixture_digest(&sig, &transcript);
         let mut b = ScriptBuilder::new();
-        for _ in 0..3 {
-            // stand-in for the three parked `previous` copies
-            b.add_data(&[0xaa; 32]).unwrap();
-            b.add_op(OpToAltStack).unwrap();
-        }
         for i in (0..64).rev() {
             // park words w63-first so w0 pops first, as the witness does
             b.add_data(&sig.proof[32 * i..32 * i + 32]).unwrap();
@@ -486,10 +552,6 @@ mod tests {
         let mut proof = sig.proof.clone();
         proof[100] ^= 1;
         let mut b = ScriptBuilder::new();
-        for _ in 0..3 {
-            b.add_data(&[0xaa; 32]).unwrap();
-            b.add_op(OpToAltStack).unwrap();
-        }
         for i in (0..64).rev() {
             b.add_data(&proof[32 * i..32 * i + 32]).unwrap();
             b.add_op(OpToAltStack).unwrap();
@@ -515,7 +577,10 @@ mod tests {
     /// genesis covenant id is derived from it and the outputs it authorizes.
     fn funding_coin() -> (TransactionOutpoint, UtxoEntry) {
         let point = TransactionOutpoint::new(TransactionId::from_bytes([0x71; 32]), 7);
-        (point, UtxoEntry::new(INITIAL + FEE, always_true_spk(), 1, false, None))
+        (
+            point,
+            UtxoEntry::new(INITIAL + FEE, always_true_spk(), 1, false, None),
+        )
     }
 
     fn true_input(outpoint: TransactionOutpoint) -> TransactionInput {
@@ -550,7 +615,10 @@ mod tests {
             point,
             [(0u32, &vault_out)].into_iter(),
         );
-        let vault_out = TransactionOutput { covenant: Some(CovenantBinding::new(0, id)), ..vault_out };
+        let vault_out = TransactionOutput {
+            covenant: Some(CovenantBinding::new(0, id)),
+            ..vault_out
+        };
         let mut tx = Transaction::new(
             1,
             vec![true_input(point)],
@@ -561,8 +629,13 @@ mod tests {
             vec![],
         );
         tx.finalize();
-        let utxo =
-            UtxoEntry::new(INITIAL, tx.outputs[0].script_public_key.clone(), 1, false, Some(id));
+        let utxo = UtxoEntry::new(
+            INITIAL,
+            tx.outputs[0].script_public_key.clone(),
+            1,
+            false,
+            Some(id),
+        );
         let point = TransactionOutpoint::new(tx.id(), 0);
         (tx, utxo, point)
     }
@@ -613,14 +686,25 @@ mod tests {
         let id = vault_utxo.covenant_id.unwrap();
         let mut tx = Transaction::new(
             1,
-            vec![vault_input(vault_point, vault_utxo.clone(), previous, salt, proof, &redeem)],
+            vec![vault_input(
+                vault_point,
+                vault_utxo.clone(),
+                previous,
+                salt,
+                proof,
+                &redeem,
+            )],
             vec![
                 TransactionOutput {
                     value: change,
                     script_public_key: pay_to_script_hash_script(&build_vault_redeem(previous)),
                     covenant: Some(CovenantBinding::new(0, id)),
                 },
-                TransactionOutput { value: PAYMENT, script_public_key: payment_spk, covenant: None },
+                TransactionOutput {
+                    value: PAYMENT,
+                    script_public_key: payment_spk,
+                    covenant: None,
+                },
             ],
             0,
             Default::default(),
@@ -632,7 +716,11 @@ mod tests {
     }
 
     /// Sign a fixture payment against a fresh chain: key signs `previous` in.
-    fn signed_payment(guard: &Word, seed: Word, previous: Word) -> (crate::Spend, Signature, TransactionOutpoint, UtxoEntry) {
+    fn signed_payment(
+        guard: &Word,
+        seed: Word,
+        previous: Word,
+    ) -> (crate::Spend, Signature, TransactionOutpoint, UtxoEntry) {
         let (_genesis, utxo, point) = genesis_tx(guard);
         let _ = &utxo;
         let key = SigningKey::from_seed(seed);
@@ -696,10 +784,14 @@ mod tests {
             ("replace successor script", |t| {
                 t.outputs[0].script_public_key = t.outputs[1].script_public_key.clone()
             }),
-            ("additional output", |t| t.outputs.push(t.outputs[1].clone())),
+            ("additional output", |t| {
+                t.outputs.push(t.outputs[1].clone())
+            }),
             ("reorder outputs", |t| t.outputs.swap(0, 1)),
             ("unbind the successor", |t| t.outputs[0].covenant = None),
-            ("malformed witness", |t| t.inputs[0].signature_script.clear()),
+            ("malformed witness", |t| {
+                t.inputs[0].signature_script.clear()
+            }),
             ("change lock time", |t| t.lock_time = 1),
             ("change sequence", |t| t.inputs[0].sequence = 1),
             ("add payload", |t| t.payload = vec![1]),
@@ -713,7 +805,10 @@ mod tests {
         }
         let mut wrong = utxo.clone();
         wrong.amount += 1;
-        assert!(verify_tx(&tx, &[wrong]).is_err(), "accepted wrong input value");
+        assert!(
+            verify_tx(&tx, &[wrong]).is_err(),
+            "accepted wrong input value"
+        );
     }
 
     #[test]
@@ -748,6 +843,88 @@ mod tests {
             let tx = build(proof, &salt);
             assert!(verify_tx(&tx, &[utxo.clone()]).is_err(), "accepted {label}");
         }
+    }
+
+    /// The push32 region check: the 64 word pushes must be exactly minimal
+    /// `OpData32` encodings. The non-minimal `OpPushData1` case carries the
+    /// *same* stack elements — only the signature-script bytes differ — so
+    /// only the masked compare can reject it.
+    #[test]
+    fn engine_rejects_non_push32_word_witnesses() {
+        let previous = [0x31; 32];
+        let guard = crate::ots::link(previous, SigningKey::from_seed([0x61; 32]).public_key());
+        let (spend, sig, point, utxo) = signed_payment(&guard, [0x61; 32], previous);
+        let redeem = build_vault_redeem(&guard);
+        let mut word_pushes = Vec::new();
+        for word in sig.proof.chunks(32) {
+            word_pushes.extend_from_slice(&push_bytes(word));
+        }
+        let tx_with = |words: &[u8]| {
+            let mut script = Vec::new();
+            script.extend_from_slice(&push_bytes(&sig.salt));
+            script.extend_from_slice(&push_bytes(&previous));
+            script.extend_from_slice(words);
+            script.extend_from_slice(&push_bytes(&redeem));
+            let mut tx = Transaction::new(
+                1,
+                vec![TransactionInput::new_with_compute_budget(
+                    point.clone(),
+                    script,
+                    0,
+                    17,
+                )],
+                vec![
+                    TransactionOutput {
+                        value: spend.change,
+                        script_public_key: pay_to_script_hash_script(&build_vault_redeem(
+                            &previous,
+                        )),
+                        covenant: Some(CovenantBinding::new(0, utxo.covenant_id.unwrap())),
+                    },
+                    TransactionOutput {
+                        value: PAYMENT,
+                        script_public_key: always_true_spk(),
+                        covenant: None,
+                    },
+                ],
+                0,
+                Default::default(),
+                0,
+                vec![],
+            );
+            tx.finalize();
+            tx
+        };
+        // Sanity: the honest encoding verifies.
+        verify_tx(&tx_with(&word_pushes), &[utxo.clone()]).expect("honest push32 witness verifies");
+
+        // A 31-byte first word push (OpData31).
+        let mut short = vec![0x1f];
+        short.extend_from_slice(&sig.proof[0..31]);
+        short.extend_from_slice(&word_pushes[33..]);
+        assert!(
+            verify_tx(&tx_with(&short), &[utxo.clone()]).is_err(),
+            "accepted a 31-byte word push"
+        );
+
+        // A 33-byte first word push (OpData33, word ‖ zero byte).
+        let mut long = vec![0x21];
+        long.extend_from_slice(&sig.proof[0..32]);
+        long.push(0x00);
+        long.extend_from_slice(&word_pushes[33..]);
+        assert!(
+            verify_tx(&tx_with(&long), &[utxo.clone()]).is_err(),
+            "accepted a 33-byte word push"
+        );
+
+        // Non-minimal encoding of the same 32 bytes (OpPushData1).
+        let mut nonmin = vec![0x4c, 0x20];
+        nonmin.extend_from_slice(&sig.proof[0..32]);
+        nonmin.extend_from_slice(&word_pushes[33..]);
+        assert!(
+            verify_tx(&tx_with(&nonmin), &[utxo.clone()]).is_err(),
+            "accepted a non-minimal word push"
+        );
     }
 
     /// A nonterminal key cannot install a different successor guard: the
@@ -863,9 +1040,18 @@ mod tests {
         const SIL_INPUT: usize = 8711;
         const SIL_UNITS: u64 = 178511;
         println!("KOC1 vault        raw      silverscript   ratio");
-        println!("redeem bytes      {raw_len:<8} {SIL_REDEEM:<14} {:.1}%", 100.0 * raw_len as f64 / SIL_REDEEM as f64);
-        println!("input bytes       {witness_len:<8} {SIL_INPUT:<14} {:.1}%", 100.0 * witness_len as f64 / SIL_INPUT as f64);
-        println!("script units      {units:<8} {SIL_UNITS:<14} {:.1}%", 100.0 * units as f64 / SIL_UNITS as f64);
+        println!(
+            "redeem bytes      {raw_len:<8} {SIL_REDEEM:<14} {:.1}%",
+            100.0 * raw_len as f64 / SIL_REDEEM as f64
+        );
+        println!(
+            "input bytes       {witness_len:<8} {SIL_INPUT:<14} {:.1}%",
+            100.0 * witness_len as f64 / SIL_INPUT as f64
+        );
+        println!(
+            "script units      {units:<8} {SIL_UNITS:<14} {:.1}%",
+            100.0 * units as f64 / SIL_UNITS as f64
+        );
         assert!(raw_len < SIL_REDEEM, "raw redeem must be smaller");
         assert!(witness_len < SIL_INPUT, "raw witness must be smaller");
         assert!(units < SIL_UNITS, "raw execution must be cheaper");

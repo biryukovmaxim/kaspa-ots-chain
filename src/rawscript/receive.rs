@@ -21,22 +21,24 @@
 //!                   successor SPK == own input SPK (state is preserved, so
 //!                   the P2SH address is unchanged — no self-extraction)
 //!   pay witness (bottom→top):
-//!     mode1, dest1, allow1, prevT, allow2, mode2, dest2,
-//!     salt, w0..w63, prevL, prevS
-//!   pay:            mode branch -> amount, allowance equation, KOC2 intent,
-//!                   digest, digit sum, recovery, link, successor splice
+//!     previous, allow, mode, dest, salt, w0..w63
+//!   pay:            native requires, output-count pin, sig-script length
+//!                   pin, mode branch -> amount, allowance equation, KOC2
+//!                   intent, digest, digit sum, recovery (per-lane word
+//!                   width checks), link, successor splice
 //! ```
 //!
-//! The altstack parks everything in exact reverse-fetch order (the only
-//! layout one LIFO stack can serve): `state, prevS, prevL, words, salt,
-//! dest2, mode2, allow2, prevT, allow1, dest1` with `mode1` left on main for
-//! the dispatch. The vault script bakes the receipt template suffix so a
-//! Receipt-mode payment can compute the new receipt's P2SH address on chain.
+//! The single `previous` copy rides the main-stack bottom the whole pay
+//! entry (transcript, link, successor all consume it), with `allow` riding
+//! above it through the equation; the altstack parks the rest in exact
+//! reverse-fetch order (the only layout one LIFO stack can serve):
+//! `state, zero32, words, salt, dest2, mode2, amt`, with the equation
+//! re-parking its `amt` copy as widened `amtLE` for the transcript. The
+//! vault script bakes the receipt template suffix so a Receipt-mode
+//! payment can compute the new receipt's P2SH address on chain.
 
 use crate::ots::{PROOF_BYTES, Word};
-use crate::rawscript::{
-    emit_digit_sum, emit_num2bin_le, emit_recovery, push_bytes,
-};
+use crate::rawscript::{emit_digit_sum, emit_num2bin_le, emit_recovery, push_bytes};
 use kaspa_txscript::opcodes::codes::*;
 use kaspa_txscript::script_builder::{ScriptBuilder, ScriptBuilderResult};
 
@@ -79,6 +81,14 @@ pub fn receipt_template_suffix() -> Vec<u8> {
 
 fn emit_receipt(b: &mut ScriptBuilder, destination_hash: &Word) -> ScriptBuilderResult<()> {
     b.add_data(destination_hash)?; // state at main-bottom for the whole script
+
+    // `emits none`: no output of this spend may continue the receipt's
+    // covenant id, or a receipt could hand its lineage to an arbitrary
+    // script. Delivery and termination are independent properties.
+    b.add_op(OpTxInputIndex)?;
+    b.add_op(OpAuthOutputCount)?;
+    b.add_op(Op0)?;
+    b.add_op(OpNumEqualVerify)?;
 
     // zero32 = hash ⊕ hash, parked once and borrowed per use (no 33-byte
     // literals; the receipt must stay tiny).
@@ -186,9 +196,18 @@ pub fn build_receive_vault_redeem(guard: &Word, min_receive: u64) -> Vec<u8> {
     build_receive_vault_with_sites(guard, min_receive).0
 }
 
+/// Bound shared by the builders: values at or above 2^63 parse as negative
+/// script numbers little-endian, which would brick the on-chain checks
+/// (`min_receive > 0` reads false). Same bound as `advanced::Pay`.
+const MAX_STATE_VALUE: u64 = kaspa_consensus_core::constants::MAX_SOMPI;
+
 /// The redeem plus the byte offsets of every baked guard literal (test
 /// oracle for the successor splice).
 pub fn build_receive_vault_with_sites(guard: &Word, min_receive: u64) -> (Vec<u8>, Vec<usize>) {
+    assert!(
+        (1..=MAX_STATE_VALUE).contains(&min_receive),
+        "min_receive must be a positive script number"
+    );
     let mut len = 0xFFFFi64;
     loop {
         let mut b = ScriptBuilder::new();
@@ -203,8 +222,13 @@ pub fn build_receive_vault_with_sites(guard: &Word, min_receive: u64) -> (Vec<u8
 }
 
 /// The witness pushes for `pay` (bottom→top), matching the parking plan.
-/// `destination` is the versioned SPK bytes for Direct / Receipt, or the
-/// 32-byte receiver covenant ID for Credit. Amounts travel as script numbers.
+/// Every signed field appears exactly once; the script duplicates each
+/// internally, so the bytes the signature covers and the bytes every check
+/// consumes are the same by construction. `destination` is the versioned
+/// SPK bytes for Direct / Receipt, or the 32-byte receiver covenant ID for
+/// Credit. `allowance` travels as 8 raw little-endian bytes (a positive
+/// script number below 2^63), `mode` as one raw byte: both fixed-width, so
+/// the word pushes start at a script-computable offset.
 pub fn receive_vault_witness_pushes(
     previous: &Word,
     salt: &Word,
@@ -213,23 +237,26 @@ pub fn receive_vault_witness_pushes(
     mode: i64,
     destination: &[u8],
 ) -> Vec<Vec<u8>> {
-    assert_eq!(proof.len(), PROOF_BYTES, "KOC1/KOC2 proofs are exactly 2048 bytes");
-    let number = |n: i64| kaspa_txscript::serialize_i64(n, None).expect("witness numbers serialize").to_vec();
-    let mut pushes = Vec::with_capacity(73);
-    pushes.push(number(mode)); // mode1: dispatch
-    pushes.push(destination.to_vec()); // dest1: mode branch
-    pushes.push(number(allowance as i64)); // allow1: allowance equation
-    pushes.push(previous.to_vec()); // prevT: intent
-    pushes.push(number(allowance as i64)); // allow2: intent
-    pushes.push(number(mode)); // mode2: intent byte
-    pushes.push(destination.to_vec()); // dest2: intent tail
+    assert_eq!(
+        proof.len(),
+        PROOF_BYTES,
+        "KOC1/KOC2 proofs are exactly 2048 bytes"
+    );
+    assert!(
+        allowance <= MAX_STATE_VALUE,
+        "allowance must stay a positive script number"
+    );
+    assert!((0..=2).contains(&mode), "mode is 0, 1 or 2");
+    let mut pushes = Vec::with_capacity(69);
+    pushes.push(previous.to_vec()); // the rider: transcript, link, successor
+    pushes.push(allowance.to_le_bytes().to_vec());
+    pushes.push(vec![mode as u8]);
+    pushes.push(destination.to_vec());
     pushes.push(salt.to_vec());
     for i in 0..64 {
         let word: Word = proof[32 * i..32 * i + 32].try_into().expect("32-byte word");
         pushes.push(word.to_vec());
     }
-    pushes.push(previous.to_vec()); // prevL: link
-    pushes.push(previous.to_vec()); // prevS: successor
     pushes
 }
 
@@ -255,7 +282,11 @@ pub fn receive_vault_sig_script(
 /// template itself), so each use site simply bakes them: a 33-byte guard
 /// literal or a 9-byte `min_receive` literal. The altstack keeps only the
 /// witness, parked in reverse-fetch order, plus the never-touched state.
-fn emit_guard(b: &mut ScriptBuilder, guard: &Word, sites: &mut Vec<usize>) -> ScriptBuilderResult<()> {
+fn emit_guard(
+    b: &mut ScriptBuilder,
+    guard: &Word,
+    sites: &mut Vec<usize>,
+) -> ScriptBuilderResult<()> {
     sites.push(b.script().len() + 1); // the 32 literal bytes, past the OpData32 opcode
     b.add_data(guard)?;
     Ok(())
@@ -337,25 +368,63 @@ fn emit_receive_entry(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
     Ok(())
 }
 
-/// The `pay` entry prologue: park the state and the whole witness in exact
-/// reverse-fetch order, leaving `mode1` on main.
-fn emit_pay_prologue(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
-    // [mode1, dest1, allow1, prevT, allow2, mode2, dest2, salt, w0..w63,
-    //  prevL, prevS, state(top)]
-    b.add_op(OpToAltStack)?; // state -> alt bottom
-    b.add_op(OpToAltStack)?; // prevS
-    b.add_op(OpToAltStack)?; // prevL
+/// The `pay` entry prologue: derive the zero, run the native requires,
+/// park the words/salt/dest1/mode2, and pin the signature-script length:
+/// leaving `[prev, allow, mode1]` on main for the dispatch.
+///
+/// Stack on entry (witness plus the state push):
+/// `[prev, allow, mode, dest, salt, w0..w63, state]`.
+fn emit_pay_prologue(b: &mut ScriptBuilder, script_len: i64) -> ScriptBuilderResult<()> {
+    // Park the state; derive zero32 from a dup (guard ⊕ guard, sliced).
+    b.add_op(OpDup)?; // [.., state, state]
+    b.add_op(OpToAltStack)?; // alt: [state]; [.., state]
+    b.add_op(OpDup)?;
+    b.add_op(OpDup)?;
+    b.add_op(OpXor)?; // [.., state, zero40]
+    b.add_op(Op0)?;
+    b.add_i64(32)?;
+    b.add_op(OpSubstr)?; // [.., state, zero32]
+    b.add_op(OpNip)?; // [.., zero32]
+    b.add_op(OpToAltStack)?; // alt: [state, zero32]
+
+    // native_spend on the pay path too.
+    emit_native_requires(b)?;
+
+    // Every pay mode emits exactly two outputs: the vault continuation and
+    // the payment (or receipt). Pin the count: the per-mode checks below
+    // pin the outputs they inspect, but an appended unbound output would
+    // otherwise drain the signed allowance as fee.
+    b.add_op(OpTxOutputCount)?;
+    b.add_op(Op2)?;
+    b.add_op(OpNumEqualVerify)?;
+
+    // Park the words (w63 first so lane 0 pops w0), then the salt.
     for _ in 0..64 {
-        b.add_op(OpToAltStack)?; // words, w63 first so lane 0 pops w0
+        b.add_op(OpToAltStack)?;
     }
-    b.add_op(OpToAltStack)?; // salt
-    b.add_op(OpToAltStack)?; // dest2
-    b.add_op(OpToAltStack)?; // mode2
-    b.add_op(OpToAltStack)?; // allow2
-    b.add_op(OpToAltStack)?; // prevT
-    b.add_op(OpToAltStack)?; // allow1
-    b.add_op(OpToAltStack)?; // dest1
-    // main: [mode1]
+    b.add_op(OpToAltStack)?; // salt; alt: [state, zero32, w.., salt]
+
+    // Signature-script length pin: five field pushes (previous 33, allowance
+    // 9, mode 2, destination 1 + len, salt 33), 64 word pushes, and the
+    // redeem push (3 + script_len); expected = 78 + len + 2112 + 3 +
+    // script_len. Together with the per-lane word-width checks in
+    // [`emit_recovery`] this closes non-minimal re-encodings of any push.
+    // [prev, allow, mode, dest]
+    b.add_op(OpSize)?; // [.., dest, dl]
+    b.add_i64(78 + 64 * 33 + 3)?;
+    b.add_op(OpAdd)?; // [.., dest, dl + 2193]
+    b.add_i64(script_len)?;
+    b.add_op(OpAdd)?; // [.., dest, expected]
+    b.add_op(OpTxInputIndex)?;
+    b.add_op(OpTxInputScriptSigLen)?; // [.., dest, expected, actual]
+    b.add_op(OpNumEqualVerify)?; // [.., dest]
+
+    // Park dest1 (fetched first, by the mode branch). mode1 survives the
+    // dispatch on main and parks below the branch amount at the convergent
+    // point, so the transcript reads amt, allow, mode2, dest2 in exact
+    // LIFO order.
+    b.add_op(OpToAltStack)?; // dest1; alt: [.., salt, dest1]
+    // main: [prev, allow, mode1]
     Ok(())
 }
 
@@ -375,16 +444,25 @@ fn emit_mode_branches(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
     b.add_op(OpIf)?;
     emit_credit_mode(b)?;
     b.add_op(OpElse)?;
+    b.add_op(OpDup)?; // test a copy; mode1 survives for the convergent park
     b.add_op(Op0)?;
     b.add_op(OpNumEqualVerify)?;
     emit_direct_mode(b)?;
     b.add_op(OpEndIf)?;
     b.add_op(OpEndIf)?;
+    // All three branches converge with [prev, allow, mode1, amount] and
+    // dest2 parked. Park the mode byte below the amount; the transcript
+    // reads amt, allow, mode2, dest2 in exact LIFO order.
+    b.add_op(OpSwap)?; // [prev, allow, amount, mode1]
+    b.add_op(OpToAltStack)?; // mode2 (below the amount); [prev, allow, amount]
+    b.add_op(OpToAltStack)?; // amt: [prev, allow]
     Ok(())
 }
 
 /// Direct (mode 0): the payment output follows the vault's continuation
 /// output, is unbound, and pays exactly the witnessed destination script.
+/// Enters `[prev, allow]`, leaves `[prev, allow, amount]` with `amt` parked
+/// for the intent.
 fn emit_direct_mode(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
     b.add_op(OpTxInputIndex)?;
     b.add_op(OpAuthOutputCount)?;
@@ -405,14 +483,17 @@ fn emit_direct_mode(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
     b.add_op(OpOutputCovenantId)?; // [payee, zero32, cov]
     b.add_op(OpEqualVerify)?; // [payee]
 
-    // outputs[payee].scriptPubKey == destination; keep payee for the amount.
+    // outputs[payee].scriptPubKey == destination. Fetch dest1, re-park a
+    // dest2 copy for the intent tail, consume dest1 in the compare.
     b.add_op(OpDup)?; // [payee, payee]
     b.add_op(OpFromAltStack)?; // dest1: [payee, payee, dest]
+    b.add_op(OpDup)?;
+    b.add_op(OpToAltStack)?; // park dest2 for the intent tail
     b.add_op(OpSwap)?; // [payee, dest, payee]
     b.add_op(OpTxOutputSpk)?; // [payee, dest, spk]
     b.add_op(OpEqualVerify)?; // [payee]
 
-    // amount = outputs[payee].value
+    // amount = outputs[payee].value, parked for the intent.
     b.add_op(OpTxOutputAmount)?; // [amount]
     Ok(())
 }
@@ -421,15 +502,16 @@ fn emit_direct_mode(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
 /// continuation) whose SPK is the receipt template keyed to
 /// `blake3(destination)`; `amount` is that output's value.
 fn emit_receipt_mode(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
-    b.add_op(OpDrop)?; // mode1 copy
-
     b.add_op(OpTxInputIndex)?;
     b.add_op(OpAuthOutputCount)?;
     b.add_op(Op2)?;
     b.add_op(OpNumEqualVerify)?;
 
-    // destination.length >= 2
+    // destination.length >= 2. Fetch dest1, re-park a dest2 copy for the
+    // intent tail, check the length, keep dest1 for the hash.
     b.add_op(OpFromAltStack)?; // dest1
+    b.add_op(OpDup)?;
+    b.add_op(OpToAltStack)?; // park dest2 for the intent tail
     b.add_op(OpDup)?;
     b.add_op(OpSize)?; // [dest, dest, len]
     b.add_op(Op2)?;
@@ -462,7 +544,7 @@ fn emit_receipt_mode(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
     b.add_op(OpTxOutputSpk)?;
     b.add_op(OpEqualVerify)?;
 
-    // amount = outputs[r].value
+    // amount = outputs[r].value, parked for the intent.
     b.add_op(OpTxInputIndex)?;
     b.add_op(OpTrue)?;
     b.add_op(OpAuthOutputIdx)?;
@@ -474,8 +556,6 @@ fn emit_receipt_mode(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
 /// single authorized output pays its own script; `destination` names that
 /// receiver's covenant ID, and `amount` is the credited value delta.
 fn emit_credit_mode(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
-    b.add_op(OpDrop)?; // mode1 copy
-
     b.add_op(OpTxInputIndex)?;
     b.add_op(OpAuthOutputCount)?;
     b.add_op(OpTrue)?;
@@ -495,8 +575,11 @@ fn emit_credit_mode(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
     b.add_op(OpNot)?;
     b.add_op(OpVerify)?;
 
-    // destination == the receiver's covenant id
+    // destination == the receiver's covenant id. Fetch dest1, re-park a
+    // dest2 copy for the intent tail, consume dest1 in the compare.
     b.add_op(OpFromAltStack)?; // dest1
+    b.add_op(OpDup)?;
+    b.add_op(OpToAltStack)?; // park dest2 for the intent tail
     emit_receiver_index(b)?;
     b.add_op(OpInputCovenantId)?; // [dest, covr]
     b.add_op(OpEqualVerify)?;
@@ -516,7 +599,8 @@ fn emit_credit_mode(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
     b.add_op(OpTxInputSpk)?; // [credited, spk_out, spk_in]
     b.add_op(OpEqualVerify)?; // [credited]
 
-    // amount = outputs[credited].value - inputs[receiver].value
+    // amount = outputs[credited].value - inputs[receiver].value, parked
+    // for the intent.
     b.add_op(OpTxOutputAmount)?;
     emit_receiver_index(b)?;
     b.add_op(OpTxInputAmount)?;
@@ -524,34 +608,46 @@ fn emit_credit_mode(b: &mut ScriptBuilder) -> ScriptBuilderResult<()> {
     Ok(())
 }
 
-/// After the mode branch: the allowance equation and the KOC2 intent.
-/// Enters with `[amount]` on main.
+/// After the mode branch: `amount > 0`, the allowance equation, and the
+/// KOC2 intent transcript. Enters with `[prev, allow]` on main and the
+/// branch-parked `amt` on the altstack top; leaves `[prev, intent]`.
+///
+/// The equation parks the `allow` rider (below the branch's `amt` copy) so
+/// the transcript fetches read `amt, allow, mode2, dest2` in LIFO order;
+/// `previous` stays a main-bottom rider throughout: spliced into the
+/// transcript with a dup, not consumed.
 fn emit_intent(
     b: &mut ScriptBuilder,
     guard: &Word,
     min_receive: u64,
     sites: &mut Vec<usize>,
 ) -> ScriptBuilderResult<()> {
-    // allowance >= 0 and self.value - next.value - amount == allowance.
-    b.add_op(OpFromAltStack)?; // allow1: [amount, allow]
+    // amount > 0 (a credit-mode difference can be zero or negative).
+    b.add_op(OpFromAltStack)?; // amt: [prev, allow, amt]
     b.add_op(OpDup)?;
     b.add_op(Op0)?;
-    b.add_op(OpGreaterThanOrEqual)?;
-    b.add_op(OpVerify)?;
-    b.add_op(OpToAltStack)?; // park allow; [amount]
-    b.add_op(OpDup)?; // keep a copy for the intent: [amount, amount]
+    b.add_op(OpGreaterThan)?;
+    b.add_op(OpVerify)?; // [prev, allow, amt]
+    // self.value - next.value - amount == allowance. Widen and park an
+    // amt copy for the transcript first (Dup only reaches the top), park
+    // an allow copy for the compare, run the math on the remaining single
+    // amt, so nothing survives below the riders.
+    b.add_op(OpDup)?; // [prev, allow, amt, amt]
+    emit_num2bin_le(b, 8)?; // [prev, allow, amt, amtLE]
+    b.add_op(OpToAltStack)?; // park amtLE; [prev, allow, amt]
+    b.add_op(OpOver)?; // [prev, allow, amt, allowC]
+    b.add_op(OpToAltStack)?; // park allowC; [prev, allow, amt]
     b.add_op(OpTxInputIndex)?;
-    b.add_op(OpTxInputAmount)?; // [amount, amount, self_value]
+    b.add_op(OpTxInputAmount)?; // [prev, allow, amt, self]
     b.add_op(OpTxInputIndex)?;
     b.add_op(Op0)?;
     b.add_op(OpAuthOutputIdx)?;
-    b.add_op(OpTxOutputAmount)?; // [amount, amount, self, next]
-    b.add_op(OpSub)?; // [amount, amount, self - next]
+    b.add_op(OpTxOutputAmount)?; // [prev, allow, amt, self, next]
+    b.add_op(OpSub)?;
     b.add_op(OpSwap)?;
-    b.add_op(OpSub)?; // [amount, (self - next) - amount]
-    b.add_op(OpFromAltStack)?; // allow
-    b.add_op(OpNumEqualVerify)?; // []
-    // `amount` copy remains at the main bottom for the intent.
+    b.add_op(OpSub)?; // [prev, allow, diff]
+    b.add_op(OpFromAltStack)?; // allowC: [prev, allow, diff, allowC]
+    b.add_op(OpNumEqualVerify)?; // [prev, allow]
 
     // intent = "KOC2/pay" ‖ id ‖ guard ‖ previous ‖ LE64(min_recv)
     //          ‖ LE64(amount) ‖ LE64(allowance) ‖ u8(mode) ‖ destination
@@ -560,78 +656,104 @@ fn emit_intent(
     b.add_op(OpInputCovenantId)?;
     b.add_op(OpCat)?;
     emit_guard(b, guard, sites)?;
-    b.add_op(OpCat)?;
-    b.add_op(OpFromAltStack)?; // prevT
+    b.add_op(OpCat)?; // [prev, allow, acc]
+    // previous != zero (five rider copies: Xor eats two, Equal pairs one
+    // with zero, one splices, one keeps riding), then splice it in, ending
+    // with the accumulator back above the allow rider.
+    b.add_op(OpToAltStack)?; // park acc; [prev, allow]
+    b.add_op(OpSwap)?; // [allow, prev]
     b.add_op(OpDup)?;
-    b.add_data(&[0u8; 32])?;
+    b.add_op(OpDup)?;
+    b.add_op(OpDup)?;
+    b.add_op(OpDup)?;
+    b.add_op(OpXor)?;
     b.add_op(OpEqual)?;
     b.add_op(OpNot)?;
-    b.add_op(OpVerify)?; // previous != zero, prevT kept
-    b.add_op(OpCat)?;
-    emit_min_receive(b, min_receive)?;
-    b.add_op(OpCat)?;
-
-    // amount: parked under the accumulator, so park the acc, widen, restore.
-    b.add_op(OpToAltStack)?; // park acc
-    emit_num2bin_le(b, 8)?; // LE64(amount)
-    b.add_op(OpFromAltStack)?;
+    b.add_op(OpVerify)?; // [allow, prev, prev]
+    b.add_op(OpFromAltStack)?; // acc: [allow, prev, prev, acc]
     b.add_op(OpSwap)?;
-    b.add_op(OpCat)?;
-
-    b.add_op(OpFromAltStack)?; // allow2
-    emit_num2bin_le(b, 8)?;
-    b.add_op(OpCat)?;
-
+    b.add_op(OpCat)?; // [allow, prev, acc‖prevT]
+    b.add_op(OpToAltStack)?; // park the splice; [allow, prev]
+    b.add_op(OpSwap)?; // [prev, allow]
+    b.add_op(OpFromAltStack)?; // [prev, allow, acc‖prevT]
+    // min_receive > 0 on the pay path, then its LE64 into the transcript.
+    emit_min_receive(b, min_receive)?;
+    b.add_op(OpBin2Num)?;
+    b.add_op(Op0)?;
+    b.add_op(OpGreaterThan)?;
+    b.add_op(OpVerify)?;
+    emit_min_receive(b, min_receive)?;
+    b.add_op(OpCat)?; // [prev, acc‖min_recv]
+    // LE64(amount): already widened, so a plain cat.
+    b.add_op(OpFromAltStack)?; // amtLE
+    b.add_op(OpCat)?; // [prev, acc‖amtLE]
+    // LE64(allowance), checked nonnegative first: the rider sits under the
+    // accumulator: park the acc (on top), work the rider, splice back.
+    b.add_op(OpToAltStack)?; // park acc; [prev, allow]
+    b.add_op(OpDup)?;
+    b.add_op(Op0)?;
+    b.add_op(OpGreaterThanOrEqual)?;
+    b.add_op(OpVerify)?;
+    emit_num2bin_le(b, 8)?; // [prev, allowLE]
+    b.add_op(OpFromAltStack)?; // acc: [prev, allowLE, acc]
+    b.add_op(OpSwap)?;
+    b.add_op(OpCat)?; // [prev, acc‖allowLE]
+    // u8(mode)
     b.add_op(OpFromAltStack)?; // mode2
     emit_num2bin_le(b, 1)?;
     b.add_op(OpCat)?;
-
+    // destination tail
     b.add_op(OpFromAltStack)?; // dest2
-    b.add_op(OpCat)?;
+    b.add_op(OpCat)?; // [prev, intent]
     Ok(())
 }
 
 /// The KOC2 link check with the terminal fallback, plus `previous != guard`.
-/// Enters with `[pk]`, ends empty; consumes prevL. The guard literal is
-/// baked at each comparison site.
+/// Enters with the `[prev, pk]` rider pair and ends with `[prev]`; the
+/// successor consumes the rider. The guard literal is baked at each
+/// comparison site (three per script, all patched by the successor splice).
 fn emit_koc2_link(
     b: &mut ScriptBuilder,
     guard: &Word,
     sites: &mut Vec<usize>,
 ) -> ScriptBuilderResult<()> {
-    b.add_op(OpDup)?; // spare pk for the fallback
-    b.add_op(OpFromAltStack)?; // prevL (nonzero, checked in the intent)
-    b.add_op(OpDup)?; // keep previous for cand1
-    emit_guard(b, guard, sites)?; // [pk, pk, prev, prev, guard]
+    // Park a spare pk for the fallback candidate.
+    b.add_op(OpDup)?; // [prev, pk, pkSpare]
+    b.add_op(OpToAltStack)?; // [prev, pk]
+    // previous != guard: three rider copies (Equal pairs one with the guard
+    // literal, two remain: one for cand1, the rider for the successor).
+    b.add_op(OpToAltStack)?; // park pk; [prev]
+    b.add_op(OpDup)?;
+    b.add_op(OpDup)?;
+    emit_guard(b, guard, sites)?; // [prev, prev, prev, guard]
     b.add_op(OpEqual)?;
     b.add_op(OpNot)?;
-    b.add_op(OpVerify)?; // previous != guard; [pk, pk, prev]
+    b.add_op(OpVerify)?; // [prev, prev]
+    b.add_op(OpFromAltStack)?; // pk: [prev, prev, pk]
+    b.add_op(OpSwap)?; // [prev, pk, prev]
     b.add_data(LINK_TAG)?;
     b.add_op(OpSwap)?;
-    b.add_op(OpCat)?; // [pk, pk, tag ‖ prev]
+    b.add_op(OpCat)?; // [prev, pk, tag ‖ prev]
     b.add_op(OpSwap)?;
     b.add_op(OpCat)?;
-    b.add_op(OpBlake3)?; // [pk, cand]
-    emit_guard(b, guard, sites)?; // [pk, cand, guard]
-    b.add_op(OpDup)?;
-    b.add_op(OpToAltStack)?; // spare guard; [pk, cand, guard]
+    b.add_op(OpBlake3)?; // [prev, cand]
+    emit_guard(b, guard, sites)?; // [prev, cand, guard]
     b.add_op(OpEqual)?;
     b.add_op(OpIf)?;
-    b.add_op(OpDrop)?;
-    b.add_op(OpFromAltStack)?; // spare guard
-    b.add_op(OpDrop)?;
+    b.add_op(OpFromAltStack)?; // spare pk
+    b.add_op(OpDrop)?; // [prev]
     b.add_op(OpElse)?;
     b.add_op(OpDup)?;
     b.add_op(OpDup)?;
-    b.add_op(OpXor)?; // zero from the spare pk
+    b.add_op(OpXor)?; // [prev, zero]
     b.add_data(LINK_TAG)?;
     b.add_op(OpSwap)?;
     b.add_op(OpCat)?;
-    b.add_op(OpSwap)?;
+    b.add_op(OpFromAltStack)?; // spare pk
     b.add_op(OpCat)?;
-    b.add_op(OpBlake3)?; // [cand2]
-    b.add_op(OpFromAltStack)?; // spare guard
-    b.add_op(OpEqualVerify)?;
+    b.add_op(OpBlake3)?; // [prev, cand2]
+    emit_guard(b, guard, sites)?; // [prev, cand2, guard]
+    b.add_op(OpEqualVerify)?; // [prev]
     b.add_op(OpEndIf)?;
     Ok(())
 }
@@ -640,7 +762,8 @@ fn emit_koc2_link(
 /// this script with the guard re-keyed to `previous` everywhere — the state
 /// template *and* every baked guard literal (offsets recorded in
 /// `guard_sites` during emission). `min_receive` literals keep their value,
-/// so they need no patch.
+/// so they need no patch. Enters with the `[prev]` rider; the rider is
+/// duplicated onto the altstack (one copy per splice site) and consumed.
 fn emit_koc2_successor(
     b: &mut ScriptBuilder,
     script_len: i64,
@@ -649,6 +772,14 @@ fn emit_koc2_successor(
     let mut sites: Vec<i64> = guard_sites.iter().map(|s| *s as i64).collect();
     sites.sort_unstable();
     debug_assert!(sites.first().is_none_or(|s| *s >= STATE_LEN));
+
+    // Park prevS once per use (the state template plus every guard patch),
+    // then drop the spent rider.
+    for _ in 0..sites.len() + 1 {
+        b.add_op(OpDup)?;
+        b.add_op(OpToAltStack)?;
+    }
+    b.add_op(OpDrop)?; // []
 
     // own script from the signature script tail.
     b.add_op(OpTxInputIndex)?;
@@ -665,14 +796,6 @@ fn emit_koc2_successor(
     b.add_i64(33)?;
     b.add_i64(41)?;
     b.add_op(OpSubstr)?; // [own, min_recv]
-
-    // Park prevS once per use: the state template plus every guard patch.
-    b.add_op(OpFromAltStack)?; // prevS
-    for _ in 0..sites.len() + 1 {
-        b.add_op(OpDup)?;
-        b.add_op(OpToAltStack)?;
-    }
-    b.add_op(OpDrop)?; // the unpacked copy
 
     // state' = 0x28 ‖ prevS ‖ min_receive (park the partial, append mr).
     b.add_op(OpFromAltStack)?; // prevS
@@ -737,7 +860,7 @@ fn emit_vault(
     b.add_op(OpIf)?;
     emit_receive_entry(b)?;
     b.add_op(OpElse)?;
-    emit_pay_prologue(b)?;
+    emit_pay_prologue(b, script_len)?;
     let mut guard_sites = Vec::new();
     emit_mode_branches(b)?;
     emit_intent(b, guard, min_receive, &mut guard_sites)?;
@@ -768,11 +891,11 @@ mod tests {
         verify_tx_units,
     };
     use crate::{advanced::Mode, ots::SigningKey};
+    use kaspa_consensus_core::tx::TransactionId;
     use kaspa_consensus_core::tx::{
         CovenantBinding, ScriptPublicKey, Transaction, TransactionOutpoint, TransactionOutput,
         UtxoEntry,
     };
-    use kaspa_consensus_core::tx::TransactionId;
     use kaspa_txscript::pay_to_script_hash_script;
 
     const INITIAL: u64 = 1_000_000_000;
@@ -803,7 +926,11 @@ mod tests {
     /// Genesis vault plus a signed Direct payment spending it.
     fn direct_payment() -> (Transaction, Vec<UtxoEntry>) {
         let (head, first, previous) = fixture_chain();
-        let (genesis, utxo, point) = genesis_tx(funding_point(0x71, 7), INITIAL, vault_p2sh(&head, MIN_RECEIVE));
+        let (genesis, utxo, point) = genesis_tx(
+            funding_point(0x71, 7),
+            INITIAL,
+            vault_p2sh(&head, MIN_RECEIVE),
+        );
         let _ = genesis;
         let key = first;
 
@@ -815,22 +942,36 @@ mod tests {
             covenant: Some(CovenantBinding::new(0, utxo.covenant_id.unwrap())),
         };
         let payee_spk = always_true_spk();
-        let payee = TransactionOutput { value: PAYMENT, script_public_key: payee_spk.clone(), covenant: None };
+        let payee = TransactionOutput {
+            value: PAYMENT,
+            script_public_key: payee_spk.clone(),
+            covenant: None,
+        };
 
         let allowance = INITIAL - PAYMENT - change; // == FEE
-        let sig = key.sign_v2(&crate::advanced::Pay {
-            covenant_id: utxo.covenant_id.unwrap().as_bytes(),
-            guard: head,
-            previous,
-            min_receive: MIN_RECEIVE,
-            payment: PAYMENT,
-            allowance,
-            mode: Mode::Direct,
-            destination: spk_bytes(&payee_spk),
-        }.transcript().unwrap());
+        let sig = key.sign_v2(
+            &crate::advanced::Pay {
+                covenant_id: utxo.covenant_id.unwrap().as_bytes(),
+                guard: head,
+                previous,
+                min_receive: MIN_RECEIVE,
+                payment: PAYMENT,
+                allowance,
+                mode: Mode::Direct,
+                destination: spk_bytes(&payee_spk),
+            }
+            .transcript()
+            .unwrap(),
+        );
         let redeem = build_receive_vault_redeem(&head, MIN_RECEIVE);
         let sig_script = receive_vault_sig_script(
-            &redeem, &previous, &sig.salt, &sig.proof, allowance, MODE_DIRECT, &spk_bytes(&payee_spk),
+            &redeem,
+            &previous,
+            &sig.salt,
+            &sig.proof,
+            allowance,
+            MODE_DIRECT,
+            &spk_bytes(&payee_spk),
         );
         let mut tx = Transaction::new(
             1,
@@ -879,12 +1020,83 @@ mod tests {
         }
     }
 
+    /// Word widths are checked per lane (OpSize == 32) and the whole
+    /// signature-script length is pinned: a 33-byte word push, and a
+    /// non-minimal re-encoding of an otherwise-identical witness, must
+    /// both fail.
+    #[test]
+    fn pay_rejects_wrong_width_and_reencoded_witnesses() {
+        let (tx, entries) = direct_payment();
+        // Witness layout: previous (33), allowance (9), mode (2),
+        // destination (1 + 37 for the Direct SPK), salt (33), 64 words.
+        const WORDS_START: usize = 33 + 9 + 2 + 38 + 33;
+        let words_start = WORDS_START;
+        let redeem_len = tx.inputs[0].signature_script.len() - WORDS_START - 64 * 33;
+        let mk = |words: &[u8]| {
+            let mut sig = tx.inputs[0].signature_script.clone();
+            sig.truncate(words_start);
+            sig.extend_from_slice(words);
+            // re-append the redeem push verbatim
+            let redeem =
+                &tx.inputs[0].signature_script[tx.inputs[0].signature_script.len() - redeem_len..];
+            sig.extend_from_slice(redeem);
+            let mut t = tx.clone();
+            t.inputs[0].signature_script = sig;
+            t.finalize();
+            t
+        };
+        // Sanity: the honest reassembly verifies.
+        let honest: Vec<u8> =
+            tx.inputs[0].signature_script[words_start..words_start + 64 * 33].to_vec();
+        verify_tx(&mk(&honest), &entries).expect("honest reassembly verifies");
+
+        // A 33-byte first word push (OpData33, word ‖ zero byte).
+        let mut long = vec![0x21u8];
+        long.extend_from_slice(&honest[1..33]);
+        long.push(0x00);
+        long.extend_from_slice(&honest[33..]);
+        assert!(
+            verify_tx(&mk(&long), &entries).is_err(),
+            "accepted a 33-byte word push"
+        );
+
+        // A non-minimal encoding of the same 32-byte word (OpPushData1).
+        let mut nonmin = vec![0x4cu8, 0x20];
+        nonmin.extend_from_slice(&honest[1..33]);
+        nonmin.extend_from_slice(&honest[33..]);
+        assert!(
+            verify_tx(&mk(&nonmin), &entries).is_err(),
+            "accepted a non-minimal word push"
+        );
+    }
+
+    /// The pay path pins tx.outputs.length == 2: an appended unbound output
+    /// (draining the signed allowance as fee) must fail.
+    #[test]
+    fn pay_rejects_an_appended_output() {
+        let (tx, entries) = direct_payment();
+        let mut t = tx.clone();
+        t.outputs.push(TransactionOutput {
+            value: 1,
+            script_public_key: always_true_spk(),
+            covenant: None,
+        });
+        t.finalize();
+        assert!(
+            verify_tx(&t, &entries).is_err(),
+            "accepted an appended output"
+        );
+    }
+
     /// The receive entry: an ordinary deposit tops the vault up in place.
     #[test]
     fn receive_entry_accepts_a_top_up() {
         let (head, _, _) = fixture_chain();
-        let (genesis, vault_utxo, vault_point) =
-            genesis_tx(funding_point(0x72, 3), INITIAL, vault_p2sh(&head, MIN_RECEIVE));
+        let (genesis, vault_utxo, vault_point) = genesis_tx(
+            funding_point(0x72, 3),
+            INITIAL,
+            vault_p2sh(&head, MIN_RECEIVE),
+        );
         let _ = genesis;
         let sponsor_point = funding_point(0x73, 9);
         let sponsor = UtxoEntry::new(DEPOSIT + FEE, always_true_spk(), 1, false, None);
@@ -894,10 +1106,14 @@ mod tests {
         let mut tx = Transaction::new(
             1,
             vec![
-                covenant_input(vault_point, {
-                    let redeem = build_receive_vault_redeem(&head, MIN_RECEIVE);
-                    push_bytes(&redeem)
-                }, 25),
+                covenant_input(
+                    vault_point,
+                    {
+                        let redeem = build_receive_vault_redeem(&head, MIN_RECEIVE);
+                        push_bytes(&redeem)
+                    },
+                    25,
+                ),
                 true_input(sponsor_point),
             ],
             vec![
@@ -906,7 +1122,11 @@ mod tests {
                     script_public_key: vault_p2sh(&head, MIN_RECEIVE),
                     covenant: Some(CovenantBinding::new(0, vault_utxo.covenant_id.unwrap())),
                 },
-                TransactionOutput { value: change, script_public_key: always_true_spk(), covenant: None },
+                TransactionOutput {
+                    value: change,
+                    script_public_key: always_true_spk(),
+                    covenant: None,
+                },
             ],
             0,
             Default::default(),
@@ -922,15 +1142,21 @@ mod tests {
         let mut low = tx.clone();
         low.outputs[0].value = INITIAL; // delta 0 < MIN_RECEIVE
         low.finalize();
-        assert!(verify_tx(&low, &entries).is_err(), "accepted a below-minimum top-up");
+        assert!(
+            verify_tx(&low, &entries).is_err(),
+            "accepted a below-minimum top-up"
+        );
     }
 
     /// The receipt mode: pay mints a receipt covenant, then anyone claims it.
     #[test]
     fn receipt_mode_mints_and_claims() {
         let (head, first, previous) = fixture_chain();
-        let (genesis, vault_utxo, vault_point) =
-            genesis_tx(funding_point(0x74, 1), INITIAL, vault_p2sh(&head, MIN_RECEIVE));
+        let (genesis, vault_utxo, vault_point) = genesis_tx(
+            funding_point(0x74, 1),
+            INITIAL,
+            vault_p2sh(&head, MIN_RECEIVE),
+        );
         let _ = genesis;
         let change = INITIAL - PAYMENT - FEE;
         let payee_spk = always_true_spk();
@@ -949,8 +1175,11 @@ mod tests {
             script_public_key: vault_p2sh(&previous, MIN_RECEIVE),
             covenant: None, // filled below once the receipt id is known
         };
-        let receipt_out =
-            TransactionOutput { value: PAYMENT, script_public_key: receipt_spk.clone(), covenant: None };
+        let receipt_out = TransactionOutput {
+            value: PAYMENT,
+            script_public_key: receipt_spk.clone(),
+            covenant: None,
+        };
         // The receipt output is a continuation binding carrying the vault's
         // own covenant id (the receipt dies on claim, so it never continues).
         let vault_id = vault_utxo.covenant_id.unwrap();
@@ -958,23 +1187,35 @@ mod tests {
             covenant: Some(CovenantBinding::new(0, vault_id)),
             ..successor
         };
-        let receipt_out =
-            TransactionOutput { covenant: Some(CovenantBinding::new(0, vault_id)), ..receipt_out };
+        let receipt_out = TransactionOutput {
+            covenant: Some(CovenantBinding::new(0, vault_id)),
+            ..receipt_out
+        };
 
         let allowance = INITIAL - PAYMENT - change; // == FEE
-        let sig = first.sign_v2(&crate::advanced::Pay {
-            covenant_id: vault_utxo.covenant_id.unwrap().as_bytes(),
-            guard: head,
-            previous,
-            min_receive: MIN_RECEIVE,
-            payment: PAYMENT,
-            allowance,
-            mode: Mode::Receipt,
-            destination: spk_bytes(&payee_spk),
-        }.transcript().unwrap());
+        let sig = first.sign_v2(
+            &crate::advanced::Pay {
+                covenant_id: vault_utxo.covenant_id.unwrap().as_bytes(),
+                guard: head,
+                previous,
+                min_receive: MIN_RECEIVE,
+                payment: PAYMENT,
+                allowance,
+                mode: Mode::Receipt,
+                destination: spk_bytes(&payee_spk),
+            }
+            .transcript()
+            .unwrap(),
+        );
         let redeem = build_receive_vault_redeem(&head, MIN_RECEIVE);
         let sig_script = receive_vault_sig_script(
-            &redeem, &previous, &sig.salt, &sig.proof, allowance, MODE_RECEIPT, &spk_bytes(&payee_spk),
+            &redeem,
+            &previous,
+            &sig.salt,
+            &sig.proof,
+            allowance,
+            MODE_RECEIPT,
+            &spk_bytes(&payee_spk),
         );
         let mut pay = Transaction::new(
             1,
@@ -994,8 +1235,16 @@ mod tests {
         let receipt_utxo = UtxoEntry::new(PAYMENT, receipt_spk.clone(), 1, false, Some(vault_id));
         let claim = Transaction::new(
             1,
-            vec![covenant_input(receipt_point, push_bytes(&receipt_redeem), 25)],
-            vec![TransactionOutput { value: PAYMENT, script_public_key: payee_spk.clone(), covenant: None }],
+            vec![covenant_input(
+                receipt_point,
+                push_bytes(&receipt_redeem),
+                25,
+            )],
+            vec![TransactionOutput {
+                value: PAYMENT,
+                script_public_key: payee_spk.clone(),
+                covenant: None,
+            }],
             0,
             Default::default(),
             0,
@@ -1007,19 +1256,24 @@ mod tests {
 
         // A claim to any other script must fail.
         let mut bad = claim.clone();
-        bad.outputs[0].script_public_key =
-            kaspa_txscript::pay_to_script_hash_script(&[0x51, 0x51]);
+        bad.outputs[0].script_public_key = kaspa_txscript::pay_to_script_hash_script(&[0x51, 0x51]);
         bad.finalize();
         let receipt_utxo2 = UtxoEntry::new(PAYMENT, receipt_spk, 1, false, Some(vault_id));
-        assert!(verify_tx(&bad, &[receipt_utxo2]).is_err(), "accepted a diverted claim");
+        assert!(
+            verify_tx(&bad, &[receipt_utxo2]).is_err(),
+            "accepted a diverted claim"
+        );
     }
 
     /// The credit mode: the next input is a peer vault credited in place.
     #[test]
     fn credit_mode_pays_a_peer_vault() {
         let (head, first, previous) = fixture_chain();
-        let (_, vault_utxo, vault_point) =
-            genesis_tx(funding_point(0x75, 5), INITIAL, vault_p2sh(&head, MIN_RECEIVE));
+        let (_, vault_utxo, vault_point) = genesis_tx(
+            funding_point(0x75, 5),
+            INITIAL,
+            vault_p2sh(&head, MIN_RECEIVE),
+        );
 
         // The peer receiver vault.
         let (receiver_head, _, _) = fixture_chain();
@@ -1040,8 +1294,13 @@ mod tests {
 
         let credited_in = 700_000_000u64;
         let credited_out = credited_in + PAYMENT;
-        let receiver_entry =
-            UtxoEntry::new(credited_in, receiver_spk.clone(), 1, false, Some(receiver_id));
+        let receiver_entry = UtxoEntry::new(
+            credited_in,
+            receiver_spk.clone(),
+            1,
+            false,
+            Some(receiver_id),
+        );
 
         let change = INITIAL - PAYMENT - FEE;
         let allowance = INITIAL - PAYMENT - change; // == FEE
@@ -1058,30 +1317,44 @@ mod tests {
             covenant: Some(CovenantBinding::new(1, receiver_id)),
         };
 
-        let sig = first.sign_v2(&crate::advanced::Pay {
-            covenant_id: vault_utxo.covenant_id.unwrap().as_bytes(),
-            guard: head,
-            previous,
-            min_receive: MIN_RECEIVE,
-            payment: PAYMENT,
-            allowance,
-            mode: Mode::Credit,
-            destination: receiver_id.as_bytes().to_vec(),
-        }.transcript().unwrap());
+        let sig = first.sign_v2(
+            &crate::advanced::Pay {
+                covenant_id: vault_utxo.covenant_id.unwrap().as_bytes(),
+                guard: head,
+                previous,
+                min_receive: MIN_RECEIVE,
+                payment: PAYMENT,
+                allowance,
+                mode: Mode::Credit,
+                destination: receiver_id.as_bytes().to_vec(),
+            }
+            .transcript()
+            .unwrap(),
+        );
         let redeem = build_receive_vault_redeem(&head, MIN_RECEIVE);
         let sig_script = receive_vault_sig_script(
-            &redeem, &previous, &sig.salt, &sig.proof, allowance, MODE_CREDIT, &receiver_id.as_bytes(),
+            &redeem,
+            &previous,
+            &sig.salt,
+            &sig.proof,
+            allowance,
+            MODE_CREDIT,
+            &receiver_id.as_bytes(),
         );
         let mut tx = Transaction::new(
             1,
             vec![
                 covenant_input(vault_point, sig_script, 25),
-                covenant_input(receiver_point, {
-                    // the receiver merely continues its own covenant
-                    let r = build_receive_vault_redeem(&receiver_head, MIN_RECEIVE);
-                    // receive entry: empty witness
-                    push_bytes(&r)
-                }, 25),
+                covenant_input(
+                    receiver_point,
+                    {
+                        // the receiver merely continues its own covenant
+                        let r = build_receive_vault_redeem(&receiver_head, MIN_RECEIVE);
+                        // receive entry: empty witness
+                        push_bytes(&r)
+                    },
+                    25,
+                ),
             ],
             vec![successor, credit_out],
             0,
@@ -1113,7 +1386,11 @@ mod tests {
         const SIL_RECEIPT: usize = 135;
         println!("KOC2                  raw      silverscript");
         println!("vault redeem bytes    {}      {}", vault.len(), SIL_VAULT);
-        println!("receipt redeem bytes  {}       {}", receipt.len(), SIL_RECEIPT);
+        println!(
+            "receipt redeem bytes  {}       {}",
+            receipt.len(),
+            SIL_RECEIPT
+        );
         println!("inbox redeem bytes    {}", inbox.len());
         println!("pay input bytes       {}", witness_len);
         println!("pay script units      {}", units);
@@ -1138,4 +1415,3 @@ mod tests {
         assert_eq!(&a[33..41], &100_000_000u64.to_le_bytes()[..]);
     }
 }
-
