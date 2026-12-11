@@ -45,14 +45,19 @@ The raw script family in [src/rawscript](../src/rawscript) measures it. The fami
 | KOC2 receipt redeem script | 135 B | 122 B | 90.4% |
 
 The raw figures include the hardening pass that brings the raw family to
-parity with the Argent checks: each signed witness field travels exactly
-once and is duplicated inside the script (the transcript, link and
+the Argent checks plus one stricter rule: each signed witness field travels
+exactly once and is duplicated inside the script (the transcript, link and
 successor all consume the same bytes the signature covers), the pay path
 carries the full `native_spend` requires with `min_receive > 0` and
 `amount > 0`, the receipt terminates its covenant lineage, the digit sum
 reduces per group and compares exactly 480, every proof word is width-
 checked per lane (`OpSize == 32`, ~1 VM unit per lane), and the
 signature-script length is pinned against non-minimal push re-encodings.
+The stricter rule is raw-only: pay keeps the exact two-output shape at a
+positive allowance and admits extra (sponsored or batched) outputs only at
+zero allowance, where the value equation pins every sompi of the vault
+input to its own outputs; the Argent contract keeps its documented
+permissive shape.
 Those checks account for the ~290 redeem bytes and ~2,200 VM units over
 the pre-hardening raw figures; a single masked region compare covering
 the same width property was measured at ~16,700 VM units and replaced.
