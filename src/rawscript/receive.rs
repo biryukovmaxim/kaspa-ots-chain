@@ -391,14 +391,6 @@ fn emit_pay_prologue(b: &mut ScriptBuilder, script_len: i64) -> ScriptBuilderRes
     // native_spend on the pay path too.
     emit_native_requires(b)?;
 
-    // Every pay mode emits exactly two outputs: the vault continuation and
-    // the payment (or receipt). Pin the count: the per-mode checks below
-    // pin the outputs they inspect, but an appended unbound output would
-    // otherwise drain the signed allowance as fee.
-    b.add_op(OpTxOutputCount)?;
-    b.add_op(Op2)?;
-    b.add_op(OpNumEqualVerify)?;
-
     // Park the words (w63 first so lane 0 pops w0), then the salt.
     for _ in 0..64 {
         b.add_op(OpToAltStack)?;
@@ -426,6 +418,25 @@ fn emit_pay_prologue(b: &mut ScriptBuilder, script_len: i64) -> ScriptBuilderRes
     // LIFO order.
     b.add_op(OpToAltStack)?; // dest1; alt: [.., salt, dest1]
     // main: [prev, allow, mode1]
+
+    // Output shape: the canonical pay emits exactly two outputs (vault
+    // continuation + payment or receipt). Sponsored or batched pays carry
+    // extra outputs, which may only ride along at zero allowance: the
+    // value equation then pins every sompi of this input to its own
+    // outputs, so anything beyond them must be funded by another input.
+    // At a positive allowance an appended output would drain the signed
+    // allowance as fee.
+    b.add_op(OpTxOutputCount)?;
+    b.add_op(Op2)?;
+    b.add_op(OpNumEqual)?; // [prev, allow, mode1, eq]
+    b.add_op(OpIf)?;
+    // Canonical shape: allowance may fund the fee.
+    b.add_op(OpElse)?;
+    // Extra outputs: only sound with no fee margin to drain.
+    b.add_op(OpOver)?; // [prev, allow, mode1, allow]
+    b.add_op(Op0)?;
+    b.add_op(OpNumEqualVerify)?; // [prev, allow, mode1]
+    b.add_op(OpEndIf)?;
     Ok(())
 }
 
@@ -1093,6 +1104,78 @@ mod tests {
             verify_tx(&t, &entries).is_err(),
             "accepted an appended output"
         );
+    }
+
+    /// A sponsored pay: extra inputs and outputs ride along only when the
+    /// vault commits no fee margin. With allowance 0 the value equation
+    /// pins every sompi of the vault to its own outputs, so the sponsor
+    /// change output must be funded by the sponsor's input.
+    #[test]
+    fn pay_allows_sponsored_outputs_at_zero_allowance() {
+        let (head, first, previous) = fixture_chain();
+        let (genesis, utxo, point) = genesis_tx(
+            funding_point(0x78, 8),
+            INITIAL,
+            vault_p2sh(&head, MIN_RECEIVE),
+        );
+        let _ = genesis;
+        let change = INITIAL - PAYMENT; // allowance == 0
+        let successor = TransactionOutput {
+            value: change,
+            script_public_key: vault_p2sh(&previous, MIN_RECEIVE),
+            covenant: Some(CovenantBinding::new(0, utxo.covenant_id.unwrap())),
+        };
+        let payee_spk = always_true_spk();
+        let payee = TransactionOutput {
+            value: PAYMENT,
+            script_public_key: payee_spk.clone(),
+            covenant: None,
+        };
+        let sponsor_point = funding_point(0x79, 9);
+        let sponsor = UtxoEntry::new(DEPOSIT + FEE, always_true_spk(), 1, false, None);
+        let sponsor_change = TransactionOutput {
+            value: DEPOSIT,
+            script_public_key: always_true_spk(),
+            covenant: None,
+        };
+        let sig = first.sign_v2(
+            &crate::advanced::Pay {
+                covenant_id: utxo.covenant_id.unwrap().as_bytes(),
+                guard: head,
+                previous,
+                min_receive: MIN_RECEIVE,
+                payment: PAYMENT,
+                allowance: 0,
+                mode: Mode::Direct,
+                destination: spk_bytes(&payee_spk),
+            }
+            .transcript()
+            .unwrap(),
+        );
+        let redeem = build_receive_vault_redeem(&head, MIN_RECEIVE);
+        let sig_script = receive_vault_sig_script(
+            &redeem,
+            &previous,
+            &sig.salt,
+            &sig.proof,
+            0,
+            MODE_DIRECT,
+            &spk_bytes(&payee_spk),
+        );
+        let mut tx = Transaction::new(
+            1,
+            vec![
+                covenant_input(point, sig_script, 25),
+                true_input(sponsor_point),
+            ],
+            vec![successor, payee, sponsor_change],
+            0,
+            Default::default(),
+            0,
+            vec![],
+        );
+        tx.finalize();
+        verify_tx(&tx, &[utxo, sponsor]).expect("sponsored pay verifies");
     }
 
     /// The receive entry: an ordinary deposit tops the vault up in place.

@@ -41,7 +41,7 @@ The raw script family in [src/rawscript](../src/rawscript) measures it. The fami
 | KOC1 redeem script | 6,586 B | 4,151 B | 63.0% |
 | KOC1 full input script | 8,711 B | 6,332 B | 72.7% |
 | KOC1 executed VM units | 178,511 | 136,045 | 76.2% |
-| KOC2 vault redeem script | 7,073 B | 4,689 B | 66.3% |
+| KOC2 vault redeem script | 7,073 B | 4,695 B | 66.4% |
 | KOC2 receipt redeem script | 135 B | 122 B | 90.4% |
 
 The raw figures include the hardening pass that brings the raw family to
