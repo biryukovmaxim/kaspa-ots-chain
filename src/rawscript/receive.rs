@@ -22,8 +22,9 @@
 //!                   the P2SH address is unchanged — no self-extraction)
 //!   pay witness (bottom→top):
 //!     previous, allow, mode, dest, salt, w0..w63
-//!   pay:            native requires, output-count pin, sig-script length
-//!                   pin, mode branch -> amount, allowance equation, KOC2
+//!   pay:            native requires, sig-script length pin, output shape
+//!                   (extra outputs only at zero allowance), mode branch ->
+//!                   amount, allowance equation, KOC2
 //!                   intent, digest, digit sum, recovery (per-lane word
 //!                   width checks), link, successor splice
 //! ```
@@ -1088,8 +1089,9 @@ mod tests {
         );
     }
 
-    /// The pay path pins tx.outputs.length == 2: an appended unbound output
-    /// (draining the signed allowance as fee) must fail.
+    /// At a positive allowance the pay path pins tx.outputs.length == 2: an
+    /// appended unbound output (draining the signed allowance as fee) must
+    /// fail. This fixture signs allowance == FEE > 0.
     #[test]
     fn pay_rejects_an_appended_output() {
         let (tx, entries) = direct_payment();
